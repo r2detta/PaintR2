@@ -34,6 +34,10 @@ class PAINTR2_OT_open(bpy.types.Operator):
         # UVs edited while the window was shut may have reached a new UDIM tile.
         from .. import paintset, prepare
 
+        # A file that was already open when the add-on was enabled never went
+        # through the load handler.
+        paintset.migrate()
+
         for obj in paintset.paint_objects():
             for slot in obj.material_slots:
                 if slot.material is not None:

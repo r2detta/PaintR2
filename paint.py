@@ -62,6 +62,29 @@ def active_paint_image(context=None):
     return layer.paintable_image(document.active_effect)
 
 
+def apply_paint_defaults(context=None):
+    """Apply PaintR2's one-time projection paint defaults to this scene.
+
+    Blender defaults to `use_normal_falloff = True` with `normal_angle = 80`,
+    which drops paint strength to zero beyond 80 degrees and prevents painting
+    steep or grazing front-facing surfaces. Disabling it once per scene fixes
+    the cutoff while preserving any later user edit.
+    """
+    context = context or bpy.context
+    scene = getattr(context, "scene", None)
+    props = getattr(scene, "paintr2", None)
+    tool_settings = getattr(scene, "tool_settings", None)
+    if props is None or tool_settings is None:
+        return False
+
+    if props.paint_defaults_applied:
+        return False
+
+    tool_settings.image_paint.use_normal_falloff = False
+    props.paint_defaults_applied = True
+    return True
+
+
 def sync_canvas(context=None):
     """Point Blender's paint canvas at the active PAINT layer.
 
@@ -121,6 +144,7 @@ def enter(context=None):
         except RuntimeError as error:
             return None, str(error)
 
+    apply_paint_defaults(context)
     sync_canvas(context)
     return image, None
 
@@ -164,6 +188,7 @@ def auto_sync_mode(context=None):
                 bpy.ops.object.mode_set(mode=PAINT_MODE)
             except RuntimeError:
                 return None
+        apply_paint_defaults(context)
         sync_canvas(context)
         return image
 

@@ -12,8 +12,9 @@ Architecture
     document.py     the layer stack, hung off Material -- the source of truth
     procedural.py   generated layer sources and masks (gradient, and the seams
                     cut for the kinds that come after it)
-    paintset.py     the Paint / Paint_high collections: which models the
-                    session is painting, and the high-poly each bakes from
+    paintset.py     the paint set: which models the session is painting (a
+                    custom property), and the Paint_high collection each
+                    bakes its high-poly from
     isolation.py    hides everything outside the paint set while the window
                     is open, and fades the models not being worked on
     clipboard.py    copies layers between materials, images and all

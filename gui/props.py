@@ -42,7 +42,11 @@ Row kinds
 ``color``      a swatch that opens the picker        -- ``value`` (rgba)
 ``idblock``    a datablock: pick, make, clear        -- ``items``, ``buttons``
 ``preview``    a square picture, nothing to click    -- ``texture``
-``panel``      a collapsible group                   -- ``rows``, ``toggle``
+``panel``      a collapsible group                   -- ``rows``, ``toggle``;
+               with ``max_height`` (1x pixels) a body taller than that
+               scrolls inside it, with its own bar and wheel; ``actions``,
+               a list of ``{label, action, desc}``, are small buttons at the
+               right end of the header -- All / None over a list of ticks
 ``curve``      the falloff curve editor              -- ``samples``, ``points``
 ``vector``     several numbers on one row, side by side -- ``fields``: a list
                of ``value`` rows, each with its component in its key
@@ -50,6 +54,9 @@ Row kinds
 ``chips``      independent toggles, drawn as segments -- ``chips``: a list of
                ``{owner, key, value, label, desc}``; the full row width, no
                label column. A layer's channels.
+
+A ``bool`` row with ``full`` drops the label column: the box at the left edge,
+its text across the row -- a list of checkboxes rather than a setting.
 
 Every row may carry ``suffix``: the small square toggles Blender aligns onto
 the end of a row -- pressure, overlay visibility, "unified" -- as a list of
@@ -162,6 +169,15 @@ class PropertyPanel(Widget):
         # anything hidden to scroll to.
         self.scroll = 0
 
+        # A sub-panel with `max_height` scrolls on its own, inside the rows:
+        # its offset by panel key, survives a spec rebuild like `_open`.
+        self._sub_scroll = {}
+        # Filled by `placed()`: the visible box of every scrolling sub-panel,
+        # and which rows sit inside one -- a row scrolled out of sight is
+        # neither drawn nor clicked.
+        self._viewports = []
+        self._row_clip = {}
+
     # --- tree -------------------------------------------------------------
 
     def attach(self, root, parent=None):
@@ -189,6 +205,8 @@ class PropertyPanel(Widget):
             height = self.px(self.ROW_HEIGHT)
             if self.is_open(row):
                 inner = self.measure(row.get("rows") or (), depth + 1)
+                if row.get("max_height"):
+                    inner = min(inner, self.px(row["max_height"]))
                 if inner:
                     height += self.px(self.ROW_GAP) + inner
                     if depth:
@@ -262,6 +280,8 @@ class PropertyPanel(Widget):
         """
         pad = self.px(self.PADDING)
         out = []
+        self._viewports = []
+        self._row_clip = {}
         self._place(
             self.rows,
             self.x + pad,
@@ -272,7 +292,7 @@ class PropertyPanel(Widget):
         )
         return out
 
-    def _place(self, rows, x, top, width, depth, out):
+    def _place(self, rows, x, top, width, depth, out, clip=None):
         gap = self.px(self.ROW_GAP)
         indent = self.px(self.INDENT)
 
@@ -280,22 +300,71 @@ class PropertyPanel(Widget):
             height = self.row_height(row, depth)
             if row.get("kind") == 'panel':
                 header = self.px(self.ROW_HEIGHT)
-                out.append((row, (x, top - header, width, header), depth))
+                self._put(out, row, (x, top - header, width, header), depth, clip)
                 if self.is_open(row):
                     # A sub-panel's rows stay clear of the right edge of the
                     # box drawn behind them; see `_draw_subpanel_backs`.
                     inset = self.px(self.SUBPANEL_PAD) if depth else 0
+                    inner_top = top - header - gap
+                    inner_width = width - indent - inset
+                    inner_clip = clip
+                    viewport = self._viewport(row, depth, x + indent,
+                                              inner_top, inner_width)
+                    if viewport is not None:
+                        box, offset = viewport
+                        inner_clip = box if clip is None else _intersect(box, clip)
+                        inner_top += offset
+                        inner_width -= self._sub_gutter()
                     self._place(
                         row.get("rows") or (),
                         x + indent,
-                        top - header - gap,
-                        width - indent - inset,
+                        inner_top,
+                        inner_width,
                         depth + 1,
                         out,
+                        inner_clip,
                     )
             else:
-                out.append((row, (x, top - height, width, height), depth))
+                self._put(out, row, (x, top - height, width, height), depth, clip)
             top -= height + gap
+
+    def _put(self, out, row, rect, depth, clip):
+        if clip is not None:
+            # A sub-panel's header stays even when scrolled away: its lighter
+            # back is drawn from it, and its rows may still be in view.
+            outside = rect[1] >= clip[1] + clip[3] or rect[1] + rect[3] <= clip[1]
+            if outside and row.get("kind") != 'panel':
+                return
+            self._row_clip[id(row)] = clip
+        out.append((row, rect, depth))
+
+    def _viewport(self, row, depth, x, top, width):
+        """`(box, scroll)` for a sub-panel whose body is taller than its
+        `max_height`, or None. The scroll is clamped here, so a list that got
+        shorter cannot be left scrolled past its end."""
+        limit = row.get("max_height")
+        if not limit:
+            return None
+        full = self.measure(row.get("rows") or (), depth + 1)
+        body = min(full, self.px(limit))
+        if full <= body:
+            return None
+        key = row.get("key") or row.get("label")
+        scroll = max(0, min(self._sub_scroll.get(key, 0), full - body))
+        self._sub_scroll[key] = scroll
+        box = (x, top - body, width, body)
+        self._viewports.append((key, box, full))
+        return box, scroll
+
+    def _sub_gutter(self):
+        return self.px(theme.SCROLLBAR_WIDTH) + self.px(theme.SCROLLBAR_PAD) * 2
+
+    def _visible_at(self, row, rect, mouse_x, mouse_y):
+        """Inside the row, and inside the scrolling box it sits in, if any."""
+        if not _inside(rect, mouse_x, mouse_y):
+            return False
+        clip = self._row_clip.get(id(row))
+        return clip is None or _inside(clip, mouse_x, mouse_y)
 
     def _columns(self, rect):
         """(label rect, value rect) for a property-split row."""
@@ -426,10 +495,7 @@ class PropertyPanel(Widget):
 
     def draw(self):
         if self.background is None:
-            placed = self.placed()
-            self._draw_subpanel_backs(placed)
-            for row, rect, depth in placed:
-                self._draw_row(row, rect, depth)
+            self._draw_placed(self.placed())
             return
 
         if self.width <= 0 or self.height <= 0:
@@ -441,13 +507,43 @@ class PropertyPanel(Widget):
         draw.rounded_rect(self.x, self.y, self.width, self.height, radius,
                           getattr(theme, self.background, theme.BOX_INNER))
         with draw.clip(self.x, self.y, self.width, self.height):
-            placed = self.placed()
-            self._draw_subpanel_backs(placed)
-            for row, rect, depth in placed:
-                self._draw_row(row, rect, depth)
+            self._draw_placed(self.placed())
         draw.rounded_rect_outline(self.x, self.y, self.width, self.height,
                                   radius, theme.OUTLINE)
         self._draw_scrollbar()
+
+    def _draw_placed(self, placed):
+        """The rows, with what sits in a scrolling sub-panel cut to its box."""
+        groups = {}
+        for entry in placed:
+            groups.setdefault(self._row_clip.get(id(entry[0])), []).append(entry)
+
+        free = groups.pop(None, [])
+        self._draw_subpanel_backs(free)
+        for row, rect, depth in free:
+            self._draw_row(row, rect, depth)
+
+        for box, inside in groups.items():
+            with draw.clip(*box):
+                self._draw_subpanel_backs(inside)
+                for row, rect, depth in inside:
+                    self._draw_row(row, rect, depth)
+        self._draw_sub_scrollbars()
+
+    def _draw_sub_scrollbars(self):
+        width = self.px(theme.SCROLLBAR_WIDTH)
+        for key, box, full in self._viewports:
+            x0, y0, w0, h0 = box
+            x = x0 + w0 - width - self.px(theme.SCROLLBAR_PAD)
+            bar = max(self.px(24), int(h0 * h0 / full))
+            travel = h0 - bar
+            limit = full - h0
+            position = (self._sub_scroll.get(key, 0) / limit) if limit else 0.0
+            y = y0 + h0 - bar - int(travel * position)
+            radius = width * 0.5
+            draw.rounded_rect(x, y0, width, h0, radius,
+                              theme.OUTLINE[:3] + (theme.OUTLINE[3] * 0.5,))
+            draw.rounded_rect(x, y, width, bar, radius, theme.WIDGET_TEXT_DIM)
 
     def _draw_subpanel_backs(self, placed):
         """A lighter box behind every open sub-panel, header to last row.
@@ -530,6 +626,10 @@ class PropertyPanel(Widget):
             return
 
         label_rect, value_rect = self._columns(rect)
+        if row.get("full"):
+            # A list of checkboxes, not a property split: the box at the left
+            # edge, the name across the row.
+            value_rect = rect
         # A checkbox carries its own caption. Blender does the same: under
         # property split a boolean leaves the label column empty and writes
         # its name beside the box instead.
@@ -700,11 +800,23 @@ class PropertyPanel(Widget):
             self._widget_face(
                 spot, self._hovering(spot) and not on, sunken=on, corners=corners
             )
-            colour = theme.WIDGET_TEXT_SEL if on else theme.WIDGET_TEXT
-            draw.text_centered(
-                spot[0] + spot[2] * 0.5, spot[1] + spot[3] * 0.5,
-                chip.get("label", ""), size, _dim(colour, active),
-            )
+            colour = _dim(theme.WIDGET_TEXT_SEL if on else theme.WIDGET_TEXT,
+                          active)
+            label = chip.get("label", "")
+            # A material name can be longer than its chip; cut it rather than
+            # let it run over the neighbour. The tooltip carries it whole.
+            room = spot[2] - self.px(6)
+            width, height = draw.text_dimensions(label, size)
+            if width > room:
+                draw.text_elided(
+                    spot[0] + self.px(3), spot[1] + (spot[3] - height) * 0.5,
+                    label, size, colour, room,
+                )
+            else:
+                draw.text_centered(
+                    spot[0] + spot[2] * 0.5, spot[1] + spot[3] * 0.5,
+                    label, size, colour,
+                )
 
     def _press_chips(self, row, rect, event):
         if not row.get("active", True):
@@ -1019,10 +1131,38 @@ class PropertyPanel(Widget):
 
         size = self.px(theme.FONT_SIZE)
         _, text_height = draw.text_dimensions("X", size)
+        spots = self._header_action_rects(row, rect)
+        end = spots[0][0] - gap if spots else x + width
         draw.text_elided(
             cursor, y + (height - text_height) * 0.5, row.get("label", ""), size,
-            colour, x + width - cursor,
+            colour, end - cursor,
         )
+
+        small = self.px(theme.FONT_SIZE_SMALL)
+        for spec, spot in zip(row.get("actions") or (), spots):
+            self._widget_face(spot, self._hovering(spot))
+            draw.text_centered(spot[0] + spot[2] * 0.5, spot[1] + spot[3] * 0.5,
+                               spec.get("label", ""), small, theme.WIDGET_TEXT)
+
+    def _header_action_rects(self, row, rect):
+        """The header's small buttons, right-aligned, one per action."""
+        actions = row.get("actions") or ()
+        if not actions:
+            return []
+        x, y, width, height = rect
+        small = self.px(theme.FONT_SIZE_SMALL)
+        pad = self.px(theme.PAD)
+        gap = self.px(2)
+        inset = self.px(2)
+        spots = []
+        right = x + width
+        for spec in reversed(actions):
+            text_width, _ = draw.text_dimensions(spec.get("label", ""), small)
+            button = int(text_width) + pad * 2
+            right -= button
+            spots.append((right, y + inset, button, height - inset * 2))
+            right -= gap
+        return list(reversed(spots))
 
     # --- the falloff curve ------------------------------------------------
 
@@ -1108,6 +1248,16 @@ class PropertyPanel(Widget):
         if self._curve_drag is not None:
             return self._curve_event(event)
 
+        if event.wheel:
+            # The innermost scrolling list under the pointer takes the wheel.
+            for key, box, full in reversed(self._viewports):
+                if _inside(box, event.mouse_x, event.mouse_y):
+                    step = event.wheel * self.px(self.ROW_HEIGHT) * 2
+                    self._sub_scroll[key] = max(0, min(
+                        self._sub_scroll.get(key, 0) - step, full - box[3]))
+                    self.request_redraw()
+                    return True
+
         if event.wheel and self.scrolls() and self.contains(
             event.mouse_x, event.mouse_y
         ):
@@ -1132,7 +1282,7 @@ class PropertyPanel(Widget):
             return False
 
         for row, rect, _depth in self.placed():
-            if not _inside(rect, event.mouse_x, event.mouse_y):
+            if not self._visible_at(row, rect, event.mouse_x, event.mouse_y):
                 continue
             return self._press(row, rect, event)
 
@@ -1167,6 +1317,8 @@ class PropertyPanel(Widget):
             return self._press_vector(row, rect, event)
 
         _label_rect, value_rect = self._columns(rect)
+        if row.get("full"):
+            value_rect = rect
         field, suffix_rects = self._suffix_rects(row, value_rect)
 
         for spec, spot in zip(row.get("suffix") or (), suffix_rects):
@@ -1223,6 +1375,14 @@ class PropertyPanel(Widget):
         return True
 
     def _press_panel(self, row, rect, event):
+        for spec, spot in zip(row.get("actions") or (),
+                              self._header_action_rects(row, rect)):
+            if _inside(spot, event.mouse_x, event.mouse_y):
+                action = spec.get("action")
+                self._emit_action(*(action if isinstance(action, (list, tuple))
+                                    else (action,)))
+                return True
+
         toggle = row.get("toggle")
         if toggle is not None:
             gap = self.px(theme.GAP)
@@ -1469,13 +1629,13 @@ class PropertyPanel(Widget):
 
     def _row_key_at(self, mouse_x, mouse_y):
         for row, rect, _depth in self.placed():
-            if _inside(rect, mouse_x, mouse_y):
+            if self._visible_at(row, rect, mouse_x, mouse_y):
                 return _row_id(row) or row.get("label") or row.get("kind")
         return None
 
     def tooltip_at(self, mouse_x, mouse_y):
         for row, rect, _depth in self.placed():
-            if not _inside(rect, mouse_x, mouse_y):
+            if not self._visible_at(row, rect, mouse_x, mouse_y):
                 continue
             if row.get("kind") == 'idblock':
                 _field, button_rects, unlink_rect = self._idblock_rects(row, rect)
@@ -1485,6 +1645,11 @@ class PropertyPanel(Widget):
                     if _inside(spot, mouse_x, mouse_y):
                         return spec.get("desc", "")
                 return row.get("desc", "")
+            if row.get("kind") == 'panel' and row.get("actions"):
+                for spec, spot in zip(row["actions"],
+                                      self._header_action_rects(row, rect)):
+                    if _inside(spot, mouse_x, mouse_y):
+                        return spec.get("desc", "")
             if row.get("kind") == 'chips':
                 for chip, spot in zip(row.get("chips") or (),
                                       self._chip_rects(row, rect)):
@@ -1675,6 +1840,14 @@ class Popover(Widget):
         # Everything over the panel belongs to the panel, even when no row
         # took it -- otherwise a click on its background reaches the viewport.
         return inside
+
+
+def _intersect(a, b):
+    x = max(a[0], b[0])
+    y = max(a[1], b[1])
+    x2 = min(a[0] + a[2], b[0] + b[2])
+    y2 = min(a[1] + a[3], b[1] + b[3])
+    return (x, y, max(0, x2 - x), max(0, y2 - y))
 
 
 def _row_id(row):

@@ -1,16 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The paint set: which models this session is painting, and their high-polys.
 
-Two collections, made by "Set Models" and named without ceremony:
+A model is in the set because it says so itself: "Set Models" writes a
+custom property on the object,
 
-    Paint        the models being painted
-    Paint_high   the high-polys they bake detail from
+    paintr2_paint = True
 
-Everything the window shows comes from the first one. The object list, the
-material list, which objects stay visible while the window is open, what an
-export walks -- all of it is "what is in `Paint`", which is why this is a
-collection and not a selection: a selection changes under you every time you
-click on the model.
+and everything the window shows comes from the objects of the active scene
+that carry it with a true value. The object list, the material list, which
+objects stay visible while the window is open, what an export walks -- all of
+it is "who is marked", which is why this is a mark and not a selection: a
+selection changes under you every time you click on the model. Setting the
+property to 0 takes a model out without forgetting it was ever in.
+
+Two collections sit beside the mark, named without ceremony:
+
+    Paint        optional: where "Set Models" gathers the models when
+                 "Use Collection" is on. Tidiness only -- being in it does
+                 not put a model in the set, and leaving it does not take
+                 one out.
+    Paint_high   the high-polys the models bake detail from. This one is
+                 still what makes a high-poly a high-poly.
 
 High-poly pairing is a **name match inside the high collection**, and it is
 deliberately strict:
@@ -46,6 +56,11 @@ import bpy
 
 PAINT = "Paint"
 HIGH = "Paint_high"
+
+# The custom property that puts an object in the paint set. An ID property on
+# purpose, not a registered one: it shows under Object > Custom Properties,
+# and can be added or cleared there by hand.
+MARKER = "paintr2_paint"
 
 # Suffixes a low-poly is allowed to carry and still be looked up by its base
 # name. Longest first, so `_lowpoly` is not read as `_low` with `poly` left
@@ -106,6 +121,68 @@ def ensure_pair(context=None):
     return _ensure(scene, PAINT), _ensure(scene, HIGH)
 
 
+def ensure_high(context=None):
+    """Make `Paint_high` alone, for a set that is not gathered in `Paint`."""
+    context = context or bpy.context
+    return _ensure(context.scene, HIGH)
+
+
+# --- the mark -----------------------------------------------------------------
+
+
+def is_marked(obj):
+    """True when `obj` carries the marker with a true value."""
+    try:
+        return bool(obj.get(MARKER))
+    except (AttributeError, ReferenceError, TypeError):
+        return False
+
+
+def mark(objects):
+    """Put each object in the paint set. Returns the ones that were not in."""
+    marked = []
+    for obj in objects:
+        if obj is None or is_marked(obj):
+            continue
+        obj[MARKER] = True
+        marked.append(obj)
+    return marked
+
+
+def unmark(objects):
+    """Remove the marker itself, not just its value."""
+    for obj in objects:
+        if obj is not None and MARKER in obj.keys():
+            del obj[MARKER]
+
+
+def migrate():
+    """Mark what an older file kept in `Paint`. Once per scene.
+
+    Before the marker existed the collection was the set, so a file from then has models in
+    `Paint` and no marker on any of them. Run on file load and before "Set
+    Models"; the flag on the scene is what keeps a later, deliberate removal
+    of the marker from being undone. Returns the objects it marked.
+    """
+    pending = [
+        scene for scene in bpy.data.scenes
+        if hasattr(scene, "paintr2") and not scene.paintr2.paint_set_migrated
+    ]
+    if not pending:
+        return []
+
+    marked = []
+    for obj in _meshes(paint_collection()):
+        # A marker that is already there is an answer, even when it is 0.
+        if MARKER not in obj.keys():
+            obj[MARKER] = True
+            marked.append(obj)
+
+    for scene in pending:
+        scene.paintr2.paint_set_migrated = True
+    return marked
+
+
 def move_into(objects, collection):
     """Unlink each object from everywhere it is, and link it here.
 
@@ -127,24 +204,30 @@ def move_into(objects, collection):
 
 
 def move_out(objects, context=None):
-    """Take objects out of the paint set, back under the scene root.
+    """Take objects out of the paint set.
 
     The way out of a paint session. Nothing about the material is undone --
     the stack, its images and the compiled shader all stay -- so this is
     "stop showing me this model", not "throw the painting away".
+
+    The marker goes, and a model that was gathered in `Paint` goes back under
+    the scene root; one that never was stays where it is.
     """
     context = context or bpy.context
     root = context.scene.collection
+    gathered = paint_collection()
 
-    moved = []
+    removed = []
     for obj in objects:
         if obj is None or not in_set(obj):
             continue
-        for parent in list(obj.users_collection):
-            parent.objects.unlink(obj)
-        root.objects.link(obj)
-        moved.append(obj)
-    return moved
+        unmark([obj])
+        if _under(obj, gathered):
+            for parent in list(obj.users_collection):
+                parent.objects.unlink(obj)
+            root.objects.link(obj)
+        removed.append(obj)
+    return removed
 
 
 # --- reading the set ----------------------------------------------------------
@@ -188,9 +271,27 @@ def _meshes(collection):
     return [seen[name] for name in sorted(seen)]
 
 
-def paint_objects():
-    """The models being painted. This is the set the whole window works on."""
-    return _meshes(paint_collection())
+def paint_objects(scene=None):
+    """The models being painted. This is the set the whole window works on.
+
+    Marked meshes of the active scene, by name: the same stable order
+    `_meshes` gives, for the same reason. A high-poly is never one of them,
+    whatever it carries.
+    """
+    if scene is None:
+        scene = getattr(bpy.context, "scene", None)
+    if scene is None:
+        return []
+
+    high = _names_under(high_collection())
+    seen = {}
+    for obj in scene.objects:
+        if obj.type != 'MESH' or not is_marked(obj):
+            continue
+        if any(parent.name in high for parent in obj.users_collection):
+            continue
+        seen[obj.name] = obj
+    return [seen[name] for name in sorted(seen)]
 
 
 def high_objects():
@@ -198,16 +299,20 @@ def high_objects():
     return _meshes(high_collection())
 
 
-def _under(obj, collection):
+def _names_under(collection):
     if collection is None:
-        return False
-    names = {child.name for child in descendants(collection)}
+        return set()
+    return {child.name for child in descendants(collection)}
+
+
+def _under(obj, collection):
+    names = _names_under(collection)
     return any(parent.name in names for parent in obj.users_collection)
 
 
 def in_set(obj):
     """True when `obj` is one of the models being painted."""
-    return obj is not None and _under(obj, paint_collection())
+    return obj is not None and is_marked(obj) and not is_high(obj)
 
 
 def is_high(obj):
@@ -276,10 +381,10 @@ def find_high(obj, suffix="_high"):
         return Partner(reason="no object")
 
     if is_high(obj):
-        return Partner(reason=f"{obj.name} is in {HIGH}, not {PAINT}")
+        return Partner(reason=f"{obj.name} is in {HIGH}, not in the paint set")
 
     if not in_set(obj):
-        return Partner(reason=f"{obj.name} is not in the {PAINT} collection")
+        return Partner(reason=f"{obj.name} is not in the paint set")
 
     collection = high_collection()
     if collection is None:
@@ -306,7 +411,7 @@ def status(obj, suffix="_high"):
         return HIGH, "This is a high-poly"
 
     if not in_set(obj):
-        return "", f"Not in the {PAINT} collection"
+        return "", "Not in the paint set - run Set Models"
 
     partner = find_high(obj, suffix)
     if partner:

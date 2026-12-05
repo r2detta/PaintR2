@@ -373,7 +373,7 @@ def _wants_float(channel, forced=False):
 
 def bake_channels(obj, channels, size, margin=16, float_buffer=False,
                   on_channel=None, settings=None, encode=False,
-                  normal_format='OPENGL'):
+                  normal_format='OPENGL', materials=None):
     """Bake several channels, one after another. Returns {channel: BakeResult}.
 
     One bake per channel is the only way there is: Cycles has no bake type
@@ -407,7 +407,7 @@ def bake_channels(obj, channels, size, margin=16, float_buffer=False,
             out[channel] = bake_object(
                 obj, size, margin=margin, float_buffer=float_buffer,
                 channel=channel, settings=current, encode=encode,
-                normal_format=normal_format,
+                normal_format=normal_format, materials=materials,
             )
             if out[channel].error is not None:
                 # One channel failing means the material is in a state the next
@@ -890,7 +890,8 @@ def _bake_models(context, objects, materials, channel, bake_type, surface_normal
 
 
 def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
-                settings=None, encode=False, normal_format='OPENGL'):
+                settings=None, encode=False, normal_format='OPENGL',
+                materials=None):
     """Bake one channel of every PaintR2 material on `obj` into its own image.
 
     `obj` may also be a list of models. **Models that share a material share
@@ -913,6 +914,11 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
     out as (h + 1) / 2, and Normal as the surface's normal with the height in
     it, green flipped for `normal_format` DIRECTX. Without it a
     channel is baked as the stack computes it -- what the tests read back.
+
+    `materials` narrows the bake to those texture sets (the export's material
+    chips). The models' other slots are not baked: they get a
+    throwaway target, because Cycles refuses a bake with a material that has
+    no active image, and their faces land in it and are dropped.
     """
     result = BakeResult()
     objects = list(obj) if isinstance(obj, (list, tuple)) else [obj]
@@ -933,10 +939,24 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
             users.setdefault(material, [])
             if model not in users[material]:
                 users[material].append(model)
-    materials = list(users)
+    if materials is not None:
+        wanted = set(materials)
+        users = {m: models for m, models in users.items() if m in wanted}
+    chosen = list(users)
+    materials = chosen
     if not materials:
         result.error = RuntimeError("No PaintR2 material on this object")
         return result
+
+    # Every other material on these models: baked into a throwaway image.
+    others = []
+    for model in objects:
+        for slot in model.material_slots:
+            other = slot.material
+            if (other is None or other in users or other in others
+                    or not other.use_nodes or other.node_tree is None):
+                continue
+            others.append(other)
 
     # A channel the material does not carry has no output socket to bake, and
     # asking for one is a mistake worth naming rather than a black image.
@@ -985,6 +1005,13 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
             else _EmissionDetour(material, channel, encode)
         )
 
+    elsewhere = None
+    elsewhere_nodes = []
+    if others:
+        elsewhere = bpy.data.images.new("PaintR2 Bake Elsewhere", 8, 8)
+        elsewhere_nodes = [(other, _add_bake_target(other, elsewhere))
+                           for other in others]
+
     owns_settings = settings is None
     previous = _push_bake_settings(scene, margin) if owns_settings else settings
     previous_selection = [o for o in context.view_layer.objects if o.select_get()]
@@ -1026,6 +1053,10 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
 
         for material, _, node in targets:
             _remove_bake_target(material, node)
+        for other, node in elsewhere_nodes:
+            _remove_bake_target(other, node)
+        if elsewhere is not None and elsewhere.name in bpy.data.images:
+            bpy.data.images.remove(elsewhere)
 
         solo.restore()
 

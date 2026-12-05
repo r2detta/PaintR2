@@ -942,6 +942,16 @@ class PR2_Document(PropertyGroup):
         default=True,
     )
 
+    # Whether an export writes this material's textures. Ticked in the export
+    # dialog, which lists every material of the paint set -- the Materials
+    # list only shows the active model's slots. On by default,
+    # so an export with nothing unticked is the export it always was.
+    export_enabled: BoolProperty(
+        name="Export",
+        description="Write this material's textures when exporting",
+        default=True,
+    )
+
     shader_mode: EnumProperty(
         name="Shader",
         description="How the compiled stack is shown on the model",

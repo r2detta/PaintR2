@@ -484,6 +484,17 @@ class PR2_SceneProps(PropertyGroup):
         options={'HIDDEN'},
     )
 
+    # Whether PaintR2 has applied its one-time projection paint defaults to
+    # this scene (disabling Blender's 80-degree Normal Falloff cutoff). Kept
+    # on the scene so both new and existing files get the fix once, while any
+    # later user edit to Normal Falloff is respected.
+    paint_defaults_applied: BoolProperty(
+        name="Paint Defaults Applied",
+        description="Internal: one-time Texture Paint defaults have been applied",
+        default=False,
+        options={'HIDDEN'},
+    )
+
     # Where the window was when PaintR2 took it over. Also on the session, but
     # a file saved mid-session opens on the PaintR2 workspace with no session
     # behind it, and this is how it finds its way back.
@@ -533,6 +544,23 @@ class PR2_SceneProps(PropertyGroup):
         default=(1.0, 1.0, 1.0, 1.0),
     )
 
+    use_paint_collection: BoolProperty(
+        name="Use Collection",
+        description="Also move the models into the Paint collection. Which "
+        "models are painted is decided by the paintr2_paint custom property "
+        "either way; this only gathers them in one place",
+        default=False,
+    )
+
+    # Set once the models an older file kept in `Paint` have been given the
+    # marker, so the marker being removed later is not undone.
+    paint_set_migrated: BoolProperty(
+        name="Paint Set Migrated",
+        description="Internal: models in the Paint collection have been marked",
+        default=False,
+        options={'HIDDEN'},
+    )
+
     image_udim: BoolProperty(
         name="UDIM",
         description="Make one texture per UV tile, at the resolution above. "
@@ -573,14 +601,6 @@ class PR2_SceneProps(PropertyGroup):
         "the current .blend file",
         subtype='DIR_PATH',
         default="//textures/",
-    )
-
-    export_active_only: BoolProperty(
-        name="Active Model Only",
-        description="Export only the model being worked on. Off, every model "
-        "in the paint set is exported -- which is what an export usually "
-        "means once there is more than one",
-        default=False,
     )
 
     # One tick per channel: which files an export writes is the

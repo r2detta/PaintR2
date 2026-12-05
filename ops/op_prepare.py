@@ -8,8 +8,11 @@ from .. import prepare
 
 
 class PAINTR2_OT_set_models(bpy.types.Operator):
-    """Move the selected models into the Paint collection and make every \
-material slot a PaintR2 material
+    """Put the selected models in the paint set and make every material \
+slot a PaintR2 material
+
+    A model is in the set through its paintr2_paint custom property. With \
+Use Collection on, the models are also moved into the Paint collection.
 
     A slot that already has a material keeps its name; what is inside it is \
 replaced. A model with no material gets one named after it. This cannot be \
@@ -35,11 +38,14 @@ undone from inside PaintR2 -- the original surface is gone.
         color = tuple(props.image_base_color)
 
         report = prepare.prepare_objects(
-            targets, resolution, color, context, props.image_udim
+            targets, resolution, color, context, props.image_udim,
+            props.use_paint_collection,
         )
 
-        if not report.touched and not report.moved:
-            self.report({'WARNING'}, "Nothing prepared: no mesh objects selected")
+        if not report.touched and not report.moved and not report.marked:
+            reasons = "; ".join(f"{name} is {why}" for name, why in report.skipped)
+            self.report({'WARNING'},
+                        f"Nothing prepared: {reasons or 'no mesh objects selected'}")
             return {'CANCELLED'}
 
         # The set just changed shape, so what the window shows has to change
@@ -74,7 +80,10 @@ undone from inside PaintR2 -- the original surface is gone.
 
 
 class PAINTR2_OT_unset_models(bpy.types.Operator):
-    """Take the selected models out of the Paint collection
+    """Take the selected models out of the paint set
+
+    The paintr2_paint property is removed, and a model that was in the Paint \
+collection goes back under the scene.
 
     Nothing about the material is undone: the stack, its images and the \
 compiled shader all stay, so putting the model back in re-opens the same work.
@@ -110,7 +119,7 @@ compiled shader all stay, so putting the model back in re-opens the same work.
             return {'FINISHED'}
 
         self.report({'INFO'}, f"{len(moved)} model(s) removed from "
-                              f"{paintset.PAINT}")
+                              f"the paint set")
         return {'FINISHED'}
 
 

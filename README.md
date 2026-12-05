@@ -68,6 +68,9 @@ ln -s "$PWD/PaintR2" ~/.config/blender/5.2/extensions/user_default/PaintR2
    An object with no material gets one called `<object>_Paint`; an object that
    already has one **keeps the name but has the material reset in place** — so
    whatever was in that material is gone, and only its name survives.
+   The models stay where they are in the Outliner: Set Models marks each one
+   with a `paintr2_paint` custom property, and that mark is what PaintR2 paints.
+   Tick **Use Collection** to also gather them in a `Paint` collection.
 4. Press **Open PaintR2**. The window switches to a PaintR2 workspace with the
    layers and painting tools in it.
 5. When you are done, press **Export** in the top right to bake and write the
@@ -128,6 +131,7 @@ baking, saving layer images and export — happens in the PaintR2 workspace.
 - **Bake and export the final textures** per material: Base Color,
   Roughness, Metallic, Normal (with the height baked in, OpenGL or DirectX)
   and Height — pick which ones, as PNG, OpenEXR, Targa or JPEG
+- Choose which materials to export, per model, with All / None
 - Preview modes: PBR, Unlit, Diffuse, and a baked mesh map on its own
 - Lighting, HDRI and view transform controls inside the workspace
 
@@ -151,6 +155,11 @@ baking, saving layer images and export — happens in the PaintR2 workspace.
   tile border, and UV edges where thin lines may show
 
 **Multiple objects and materials** — painted as one set, and exported together.
+- The set is every object with the `paintr2_paint` custom property. Set it to
+  `0` under Object Properties > Custom Properties to leave a model out without
+  losing its paint; **Remove from Set** clears it.
+- High-polys for mesh map baking go in the `Paint_high` collection, named
+  `<model>_high`.
 
 ---
 

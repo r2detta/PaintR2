@@ -146,6 +146,10 @@ class clip:
     region is not at the window origin.
     """
 
+    # How many clips are open. A clip inside a clip -- a scrolling list in a
+    # dialog -- must hand the outer box back on exit, not switch the test off.
+    _open = 0
+
     def __init__(self, x, y, width, height):
         self._x = int(x)
         self._y = int(y)
@@ -165,13 +169,21 @@ class clip:
         x = max(x, vx)
         y = max(y, vy)
 
+        if clip._open:
+            # Never wider than the clip it sits in.
+            px, py, pw, ph = self._previous
+            x2, y2 = min(x2, px + pw), min(y2, py + ph)
+            x, y = max(x, px), max(y, py)
+
         gpu.state.scissor_test_set(True)
         gpu.state.scissor_set(x, y, max(0, x2 - x), max(0, y2 - y))
+        clip._open += 1
         return self
 
     def __exit__(self, *exc):
+        clip._open = max(0, clip._open - 1)
         gpu.state.scissor_set(*self._previous)
-        gpu.state.scissor_test_set(False)
+        gpu.state.scissor_test_set(bool(clip._open))
         return False
 
 

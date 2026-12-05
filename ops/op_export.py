@@ -9,7 +9,7 @@ from .. import bake
 
 
 class PAINTR2_OT_bake_texture(bpy.types.Operator):
-    """Bake every switched-on channel of every model in the paint set
+    """Bake every switched-on channel of every ticked material in the paint set
 
     One file per channel per material, each in the colour space and bit depth
     that channel needs -- 16-bit Non-Color for Normal and Height, 8-bit sRGB
@@ -28,14 +28,6 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
         default=True,
     )
 
-    active_only: bpy.props.BoolProperty(
-        name="Active Model Only",
-        description="Bake only the model being worked on. Off, every model "
-        "in the Paint collection is baked -- which is what an export usually "
-        "means once there is more than one",
-        default=False,
-    )
-
     @classmethod
     def poll(cls, context):
         return bool(_targets(context))
@@ -49,15 +41,13 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
             self.report({'ERROR'}, "Select at least one mesh object")
             return {'CANCELLED'}
 
+        # Only the models carrying a material ticked for export.
+        targets = [obj for obj in targets if export_materials(obj)]
+        if not targets:
+            self.report({'ERROR'}, "No material selected for export")
+            return {'CANCELLED'}
+
         groups = _texture_groups(targets)
-        if self.active_only:
-            active = context.active_object
-            chosen = active if active in targets else targets[0]
-            # The active model's texture sets, with every model that shares
-            # them: baking it alone would write a texture holding only its
-            # half of the UVs.
-            groups = [g for g in groups if chosen in g]
-            targets = groups[0] if groups else [chosen]
 
         total_saved, total_baked, total_channels = 0, 0, 0
         failures = []
@@ -137,9 +127,10 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
         together. `(saved, baked, channels)`, or a message string."""
         props = context.scene.paintr2
 
-        materials = [m for obj in group for m in bake.paint_materials(obj)]
+        materials = list(dict.fromkeys(
+            m for obj in group for m in export_materials(obj)))
         if not materials:
-            return "no PaintR2 material on it"
+            return "no material selected for export"
 
         channels = _channels_for(props, group)
         if not channels:
@@ -161,6 +152,7 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
             settings=settings,
             encode=True,
             normal_format=props.export_normal_format,
+            materials=materials,
         )
 
         for channel, result in results.items():
@@ -226,6 +218,15 @@ class PAINTR2_OT_export_browse(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def export_materials(obj):
+    """The PaintR2 materials of `obj` ticked for export, in slot order.
+
+    The export dialog's material chips. A model whose materials
+    are all unticked is not baked at all.
+    """
+    return [m for m in bake.paint_materials(obj) if m.paintr2.export_enabled]
+
+
 def _texture_groups(models):
     """The models split into groups that share no material with each other.
 
@@ -236,9 +237,9 @@ def _texture_groups(models):
     """
     groups = []
     for obj in models:
-        own = set(bake.paint_materials(obj))
+        own = set(export_materials(obj))
         joined = [g for g in groups
-                  if own & {m for o in g for m in bake.paint_materials(o)}]
+                  if own & {m for o in g for m in export_materials(o)}]
         merged = [o for g in joined for o in g] + [obj]
         groups = [g for g in groups if g not in joined] + [merged]
     order = {obj: i for i, obj in enumerate(models)}
@@ -249,14 +250,15 @@ def _texture_groups(models):
 def _channels_for(props, models):
     """The channels to write for one model or a group, in CHANNELS order.
 
-    Every channel their materials *agree* on: baking a channel one material
-    has and another has not would leave half the slots black.
+    Every channel their ticked materials *agree* on: baking a channel one
+    material has and another has not would leave half the slots black. An
+    unticked material is not baked, so it has no say.
     """
     from .. import document as doc
 
     if not isinstance(models, (list, tuple)):
         models = [models] if models is not None else []
-    materials = [m for obj in models for m in bake.paint_materials(obj)]
+    materials = [m for obj in models for m in export_materials(obj)]
     if not materials:
         return []
 

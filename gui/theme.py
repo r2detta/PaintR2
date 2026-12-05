@@ -200,6 +200,9 @@ LIST_INSET = 2
 # rows widen the moment the stack gets short enough to fit is a list that
 # twitches.
 SCROLLBAR_WIDTH = 4
+# The tallest a list inside a dialog grows before it scrolls -- the export
+# dialog's materials. Eight rows or so; a dialog must never fill the region.
+DIALOG_LIST_MAX_HEIGHT = 180
 SCROLLBAR_PAD = 3
 
 # The colour tag strip down the left edge of a row. Narrow on purpose: it is

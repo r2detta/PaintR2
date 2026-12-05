@@ -120,7 +120,7 @@ class PAINTR2_OT_isolate_refresh(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(paintset.paint_collection())
+        return bool(paintset.paint_objects(context.scene))
 
     def execute(self, context):
         hidden = isolation.isolate(context)

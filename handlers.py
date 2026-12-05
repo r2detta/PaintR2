@@ -16,6 +16,7 @@ from bpy.app.handlers import persistent
 
 from . import history
 from . import isolation
+from . import paintset
 from . import session
 from . import storage
 from . import window as window_mod
@@ -44,6 +45,10 @@ def _on_load_post(*_args):
     scene = getattr(bpy.context, "scene", None)
     if scene is not None and hasattr(scene, "paintr2"):
         scene.paintr2.session_was_open = False
+
+    # A file from before the marker has its set in the `Paint` collection;
+    # those models are marked here, once per scene.
+    paintset.migrate()
 
     # And it opens on the PaintR2 workspace, with no session behind it. The
     # window goes back to the workspace the session came from.

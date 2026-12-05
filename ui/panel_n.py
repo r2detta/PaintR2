@@ -30,6 +30,7 @@ class PAINTR2_PT_sidebar(bpy.types.Panel):
         box.label(text="Prepare", icon='MATERIAL')
         box.prop(props, "image_resolution")
         box.prop(props, "image_udim")
+        box.prop(props, "use_paint_collection")
 
         row = box.row()
         row.scale_y = 1.3
@@ -49,8 +50,8 @@ class PAINTR2_PT_sidebar(bpy.types.Panel):
         models = paintset.paint_objects()
         set_box = layout.box()
         set_box.label(
-            text=f"{paintset.PAINT}: {len(models)} model(s)",
-            icon='OUTLINER_COLLECTION',
+            text=f"Paint set: {len(models)} model(s)",
+            icon='BRUSH_DATA',
         )
         row = set_box.row()
         row.enabled = bpy.ops.paintr2.unset_models.poll()

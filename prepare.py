@@ -260,6 +260,7 @@ class PrepareReport:
         self.created = []       # material names made this run
         self.reset = []         # material names emptied and rebuilt this run
         self.reused = []        # material names that were already ours
+        self.marked = []        # object names that joined the paint set
         self.moved = []         # object names moved into the Paint collection
         self.no_uv = []         # object names with no UV map
         self.bad_tiles = []     # names of UDIM objects with faces off the grid
@@ -273,8 +274,10 @@ class PrepareReport:
 
     def summary(self):
         parts = []
+        if self.marked:
+            parts.append(f"{len(self.marked)} model(s) added to the paint set")
         if self.moved:
-            parts.append(f"{len(self.moved)} model(s) into {paintset.PAINT}")
+            parts.append(f"{len(self.moved)} moved into {paintset.PAINT}")
         if self.created:
             parts.append(f"{len(self.created)} material created")
         if self.reset:
@@ -367,12 +370,17 @@ def prepare_object(obj, resolution, color, report, use_udim=False):
         report.reset.append(source.name)
 
 
-def prepare_objects(objects, resolution, color, context=None, use_udim=False):
-    """Make `objects` the paint set and prepare their materials.
+def prepare_objects(objects, resolution, color, context=None, use_udim=False,
+                    use_collection=False):
+    """Put `objects` in the paint set and prepare their materials.
 
-    Returns a PrepareReport. The collection move comes first: a material
-    prepared for a model that is not in the set would be a texture set the
-    window never shows.
+    Returns a PrepareReport. Joining the set comes first: a material prepared
+    for a model that is not in the set would be a texture set the window
+    never shows.
+
+    What puts a model in the set is the marker. `use_collection` also
+    gathers the models in `Paint`, which is where they were before the marker
+    existed; without it they stay where they are in the outliner.
     """
     context = context or bpy.context
     report = PrepareReport()
@@ -385,13 +393,32 @@ def prepare_objects(objects, resolution, color, context=None, use_udim=False):
     if not meshes:
         return report
 
+    from . import paint as paint_mod
+
+    paint_mod.apply_paint_defaults(context)
+
     if use_udim:
         # A floor, not a value: this is the user's Bleed setting from here on.
         settings = context.scene.tool_settings.image_paint
         settings.seam_bleed = max(settings.seam_bleed, udim.SEAM_BLEED)
 
-    paint, _high = paintset.ensure_pair(context)
-    report.moved = [obj.name for obj in paintset.move_into(meshes, paint)]
+    # An older file's set is read before this one is added to, or the flag
+    # that says "already read" would be set over models nobody marked.
+    paintset.migrate()
+
+    if use_collection:
+        paint, _high = paintset.ensure_pair(context)
+        report.moved = [obj.name for obj in paintset.move_into(meshes, paint)]
+    else:
+        # `Paint_high` is made either way: it is where the high-polys go, and
+        # it is still a collection. What is already in it is a high-poly and
+        # cannot be a model as well; gathering is what would have moved it.
+        paintset.ensure_high(context)
+        for obj in [obj for obj in meshes if paintset.is_high(obj)]:
+            report.skipped.append((obj.name, f"in {paintset.HIGH}"))
+        meshes = [obj for obj in meshes if not paintset.is_high(obj)]
+
+    report.marked = [obj.name for obj in paintset.mark(meshes)]
 
     for obj in meshes:
         prepare_object(obj, resolution, color, report, use_udim)

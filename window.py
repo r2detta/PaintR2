@@ -2384,7 +2384,7 @@ def _scene_rows(context):
     rows = [
         {
             "kind": 'label',
-            "label": f"{len(models)} model(s) in {paintset.PAINT}",
+            "label": f"{len(models)} model(s) in the paint set",
             "active": bool(models),
         },
         _row('display', "solo_active", text="Show Selected Only",
@@ -2777,33 +2777,104 @@ def _display_rows(context):
 
 
 def _export_targets(context):
-    """The models this export would write, and the channels they agree on.
+    """`(groups, files)`: the texture groups this export would bake, and how
+    many files that writes.
 
     The same answer `op_export` computes, asked here so the dialog can say
     what pressing Export will actually do. Duplicating the rule would be a way
-    for the two to disagree, so the operator's own helpers are what run.
+    for the two to disagree, so the operator's own helpers are what run. A
+    file is one ticked material times one channel its group agrees on.
     """
     from .ops import op_export
 
     scene = getattr(context, "scene", None)
     if scene is None:
-        return [], {}
+        return [], 0
 
-    targets = op_export._targets(context)
-    if scene.paintr2.export_active_only and targets:
-        active = getattr(context, "active_object", None)
-        chosen = active if active in targets else targets[0]
-        # With the models that share its materials -- the operator bakes
-        # those too, or the texture would hold only the active one's UVs.
-        targets = next((g for g in op_export._texture_groups(targets)
-                        if chosen in g), [chosen])
+    targets = [obj for obj in op_export._targets(context)
+               if obj is not None and op_export.export_materials(obj)]
+    groups = op_export._texture_groups(targets)
+    files = 0
+    for group in groups:
+        materials = {m for obj in group for m in op_export.export_materials(obj)}
+        files += len(materials) * len(
+            op_export._channels_for(scene.paintr2, group))
+    return groups, files
 
-    channels = {}
-    for obj in targets:
+
+def _export_material_list(context):
+    """[(model, [materials])] of the paint set, models in order, each with
+    its PaintR2 materials in slot order. A shared material is under every
+    model that carries it -- one flag, so it reads the same in each."""
+    from . import bake as bake_mod
+    from .ops import op_export
+
+    found = []
+    for obj in op_export._targets(context):
         if obj is None:
             continue
-        channels[obj.name] = op_export._channels_for(scene.paintr2, obj)
-    return [obj for obj in targets if obj is not None], channels
+        materials = bake_mod.paint_materials(obj)
+        if materials:
+            found.append((obj, list(dict.fromkeys(materials))))
+    return found
+
+
+def _export_material_rows(context):
+    """The export dialog's material list: one foldable panel,
+    a checkbox per material top to bottom, grouped under a foldable panel per
+    model when there is more than one. Taller than
+    `theme.DIALOG_LIST_MAX_HEIGHT`, it scrolls inside the dialog.
+
+    Every header carries All / None for the materials under it, and says
+    whose they are: "Girl Materials (9/11)".
+
+    Nothing when there is a single material -- there is nothing to choose."""
+    models = _export_material_list(context)
+    distinct = list(dict.fromkeys(m for _obj, ms in models for m in ms))
+    if len(distinct) < 2:
+        return []
+
+    def ticks(materials):
+        rows = []
+        for material in materials:
+            row = _row(f"mat:{material.name}", "export_enabled", label="",
+                       text=material.name, context=context)
+            if row is not None:
+                row["full"] = True
+                row["desc"] = f"Write {material.name}'s textures"
+                rows.append(row)
+        return rows
+
+    def header(key, title, materials, scope, rows, max_height=None):
+        on = sum(1 for m in materials if m.paintr2.export_enabled)
+        whose = f"{title}'s" if title else "all"
+        panel = {
+            "kind": 'panel',
+            "key": key,
+            "label": f"{title + ' ' if title else ''}Materials  "
+                     f"({on}/{len(materials)})",
+            "open": True,
+            "rows": _compact(rows),
+            "actions": [
+                {"label": "All", "action": ('export_select', scope, True),
+                 "desc": f"Tick {whose} materials for export"},
+                {"label": "None", "action": ('export_select', scope, False),
+                 "desc": f"Untick {whose} materials"},
+            ],
+        }
+        if max_height:
+            panel["max_height"] = max_height
+        return panel
+
+    limit = theme.DIALOG_LIST_MAX_HEIGHT
+    if len(models) == 1:
+        obj, materials = models[0]
+        return [header("export_materials", obj.name, materials, obj.name,
+                       ticks(materials), limit)]
+
+    inner = [header(f"export_model:{obj.name}", obj.name, materials, obj.name,
+                    ticks(materials)) for obj, materials in models]
+    return [header("export_materials", "", distinct, "", inner, limit)]
 
 
 def _export_dialog_rows(context):
@@ -2821,10 +2892,13 @@ def _export_dialog_rows(context):
         _row('scene', "export_resolution", label="Size", context=context),
         _row('scene', "export_format", label="Format", context=context),
         _row('scene', "bake_margin", label="Margin", context=context),
-        _separator(),
-        _row('scene', "export_active_only", label="", text="Active Model Only",
-             context=context),
     ]
+
+    # Which texture sets to write.
+    materials = _export_material_rows(context)
+    if materials:
+        rows.append(_separator())
+        rows.extend(materials)
 
     # Which channels to write: one row of chips rather than five checkboxes
     #. The Normal format sits under them only while Normal is ticked.
@@ -2849,6 +2923,13 @@ def _export_dialog_rows(context):
     return _compact(rows)
 
 
+def _export_folder(scene):
+    """The export folder as a plain absolute path. `abspath` keeps every
+    `..` of a relative path -- `.../Girl/../../../../home/...` -- which is
+    the same folder written the longest way round."""
+    return os.path.normpath(bpy.path.abspath(scene.paintr2.export_directory))
+
+
 def _export_summary(context):
     """`(footnote, can_export)` -- what Export is about to write, and whether
     there is anything to write at all.
@@ -2862,17 +2943,22 @@ def _export_summary(context):
     if scene is None:
         return "", False
 
-    targets, channels = _export_targets(context)
-    files = sum(len(channels.get(obj.name, ())) for obj in targets)
-
-    if not targets:
+    if not _export_material_list(context):
         return "No model to export", False
+
+    groups, files = _export_targets(context)
+    if not groups:
+        return "No material selected", False
     if not files:
         return "No channel switched on", False
 
-    where = bpy.path.abspath(scene.paintr2.export_directory)
-    models = f"{len(targets)} model" + ("s" if len(targets) != 1 else "")
-    return f"{files} file(s) from {models}  ->  {where}", True
+    from .ops import op_export
+
+    count = len({m for group in groups for obj in group
+                 for m in op_export.export_materials(obj)})
+    where = _export_folder(scene)
+    materials = f"{count} material" + ("s" if count != 1 else "")
+    return f"{files} file(s) from {materials}  ->  {where}", True
 
 
 def _storage_rows(context):
@@ -2964,6 +3050,18 @@ def _display_action(action, *args):
     if scene is None:
         return
 
+    if action == 'export_select':
+        # All / None on an export list header: one model's materials, or
+        # every material of the paint set when the scope is empty.
+        scope, value = args[0], bool(args[1])
+        for obj, materials in _export_material_list(bpy.context):
+            if scope and obj.name != scope:
+                continue
+            for material in materials:
+                material.paintr2.export_enabled = value
+        session.tag_redraw()
+        return
+
     if action == 'hdri_browse':
         # INVOKE, not EXEC: the operator's whole job is to put Blender's file
         # browser up, and that only happens on invoke.
@@ -3030,15 +3128,11 @@ def _bake_and_export():
     if scene is None:
         return
 
-    targets, channels = _export_targets(bpy.context)
-    expected = sum(len(channels.get(obj.name, ())) for obj in targets)
-    where = bpy.path.abspath(scene.paintr2.export_directory)
+    _groups, expected = _export_targets(bpy.context)
+    where = _export_folder(scene)
 
     try:
-        bpy.ops.paintr2.bake_texture(
-            save_files=True,
-            active_only=bool(scene.paintr2.export_active_only),
-        )
+        bpy.ops.paintr2.bake_texture(save_files=True)
     except RuntimeError as error:
         print(f"[PaintR2] bake and export failed: {error}")
         notify(f"Export failed: {error}")
@@ -3481,6 +3575,11 @@ def _panel_owner(owner, key="", context=None):
         if owner == 'effect_pattern':
             return effect.pattern
         return effect
+    if owner.startswith('mat:'):
+        # One material's document, by name: the export dialog's material
+        # chips list the whole paint set, not just the active slot.
+        material = bpy.data.materials.get(owner[4:])
+        return None if material is None else material.paintr2
     if owner == 'scene':
         # The scene-level PaintR2 block: bake resolution, which maps, samples.
         # Written from the window's Bake panel and from the sidebar alike --
@@ -4311,8 +4410,8 @@ def _falloff_panel_rows(context, brush):
         "open": False,
         "toggle": _toggle('settings', "use_normal_falloff", 'BRUSH', context),
         "rows": _compact([
-            _row('settings', "normal_angle", label="Angle", active=normal_on,
-                 context=context),
+            _row('settings', "normal_angle", label="Angle", slider=True,
+                 active=normal_on, context=context),
         ]),
     })
 
@@ -5852,6 +5951,7 @@ def _finish_spawn():
         # If the layer that happens to be active is paintable, be ready to
         # paint the moment the workspace appears.
         from . import paint
+        paint.apply_paint_defaults(bpy.context)
         paint.auto_sync_mode(bpy.context)
 
     area.tag_redraw()
