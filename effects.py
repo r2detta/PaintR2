@@ -127,7 +127,7 @@ class PR2_Effect(PropertyGroup):
     )
 
     def writes(self, channel):
-        """Whether this effect acts on `channel`.
+        """Whether this effect acts on `channel` (09_PLAN R4).
 
         Only a content effect asks: a mask is one 0..1 factor for every
         channel, so a mask effect has no channel to choose.
@@ -238,7 +238,7 @@ def apply_stack(group, stack, channel, socket, x, y, is_mask=False):
 
     An effect that has nothing to say for this channel -- a hue shift on
     roughness -- is skipped rather than raising, the same rule the adjustment
-    layer follows.
+    layer follows (D94).
     """
     from . import document as doc
 
@@ -257,7 +257,7 @@ def apply_stack(group, stack, channel, socket, x, y, is_mask=False):
 
         produced = None
         alpha = None
-        # A content effect acts on the channels it was given; a mask
+        # A content effect acts on the channels it was given (R4); a mask
         # effect acts on the mask, which is every channel at once.
         if not is_mask and not effect.writes(channel):
             continue
@@ -352,7 +352,7 @@ def add(layer, effect_type, kind="", on_mask=False, index=-1, channel=None):
     # knows the material's name and the document's resolution.
 
     # The channel it acts on: the one the rows are showing when it was added
-    #. Changed afterwards from its own chips.
+    # (R4). Changed afterwards from its own chips.
     if channel is not None:
         from . import document as doc
 

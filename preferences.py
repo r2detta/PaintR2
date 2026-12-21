@@ -36,7 +36,7 @@ class PR2_Preferences(AddonPreferences):
     # application-wide -- there is no per-viewport wire colour to write (the
     # space only offers THEME / OBJECT / RANDOM). So this is an override with
     # a borrowing rule, not a setting: it is written while the PaintR2 window
-    # has the wireframe up and taken back off the moment it does not.
+    # has the wireframe up and taken back off the moment it does not. See D76.
     wire_color_custom: BoolProperty(
         name="Custom Wireframe Colour",
         description=(

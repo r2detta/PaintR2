@@ -45,7 +45,7 @@ class PAINTR2_OT_open(bpy.types.Operator):
 
         # Only the first step happens here: the window switches workspace on
         # the next pass of the event loop, and the interface is started from
-        # there. A failure after this point is reported by that step.
+        # there (D166). A failure after this point is reported by that step.
         reason = window_mod.spawn(context)
         if reason:
             # The reason comes from the step that actually failed. It used to

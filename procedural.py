@@ -62,7 +62,7 @@ KINDS = (
 
 # What the properties panel shows for each kind, in order. Labels, ranges and
 # tooltips are not here: `window._row` reads them off the RNA definition, the
-# same way the brush popovers do.
+# same way the brush popovers do (D67).
 PARAMS = {
     'GRADIENT': ("angle", "tilt", "start", "end", "interpolation", "reverse"),
     'NOISE': ("scale", "detail", "roughness", "distortion", "contrast",
@@ -467,7 +467,7 @@ def build_channel(group, proc, channel, x, y):
     call site for a saving that does not show up in a frame time.
     """
     # One output, spread over whichever channels the layer writes to
-    #. Base Color and Normal take it as the colour it is -- a
+    # (09_PLAN S11). Base Color and Normal take it as the colour it is -- a
     # normal map built inside the group *is* a colour. A scalar channel takes
     # it as a factor; the layer's slider is multiplied on by the compiler.
     from . import document as doc
@@ -653,7 +653,7 @@ def _ensure_custom_output(tree):
         if item.item_type == 'SOCKET' and item.in_out == 'OUTPUT'
     }
 
-    # One output, whatever the material carries: which channels
+    # One output, whatever the material carries (09_PLAN S11): which channels
     # it drives, and by how much, is the layer's business. P3 spreads it over
     # the other channels; until then it is the colour.
     if CUSTOM_OUTPUT not in existing:
@@ -668,7 +668,7 @@ def _ensure_custom_output(tree):
 #
 # A custom group that reads the model's own maps -- edge wear from curvature,
 # dirt from occlusion -- used to carry an Image Texture node pointing at one
-# material's bake. Shared between materials it kept pointing at the
+# material's bake. Shared between materials (D146) it kept pointing at the
 # first one's. There is no way round that inside the group: a shader group
 # cannot take an Image through a socket (measured on 5.2: Image, String and
 # Object are not socket types a ShaderNodeTree accepts), and the group is one
@@ -839,7 +839,7 @@ def unbind_map_input(tree, map_id):
 def ensure_map_inputs(tree, material):
     """Bind every map `material` has baked that the group does not ask for yet.
 
-    Nothing to tick (user decision): a baked map is a map the group
+    Nothing to tick (user decision, D170a): a baked map is a map the group
     can use, so it is offered the moment it exists -- on the first compile
     after a bake, or when the group is made for a material that already has
     maps. The one thing that holds a map back is a socket the user unbound

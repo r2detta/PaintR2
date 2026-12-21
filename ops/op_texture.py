@@ -4,7 +4,7 @@
 Blender does this with `image.open`, which loads a file and hands it to
 whatever `context.space_data` the click came from -- an Image Editor's image,
 a node's, a texture slot's. Inside a PaintR2 window there is no such space:
-the panel is ours and not a Blender region, so the operator would load
+the panel is ours and not a Blender region (D64), so the operator would load
 the file and drop it.
 
 So the file browser is ours too. It takes the property to write the same way
@@ -68,8 +68,8 @@ class PAINTR2_OT_despeckle(bpy.types.Operator):
 
     bl_idname = "paintr2.despeckle"
     bl_label = "Clean Specks"
-    # No 'UNDO'. A memfile undo step does not contain the pixels this
-    # writes, so claiming one would put a step on Blender's stack that undoes
+    # No 'UNDO'. A memfile undo step does not contain the pixels this writes
+    # (D110), so claiming one would put a step on Blender's stack that undoes
     # everything about the file except the thing that changed. It records
     # itself on PaintR2's own ring instead, where Ctrl+Z can reach it.
     bl_options = {'REGISTER'}

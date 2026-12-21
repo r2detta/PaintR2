@@ -4,12 +4,12 @@
 //
 //   paintr2_bake input.pr2b output.pr2m
 //
-// Seven maps: ambient occlusion, thickness, position, normal, height,
-// curvature and bent normal. PaintR2 falls back to Cycles when this binary is
-// not present, so the whole reason for it is speed -- if it does not beat
-// Cycles by a wide margin it has no reason to exist.
+// Stage 1 of PLAN.md: ambient occlusion only, and the point of it is the
+// measurement rather than the code. If this does not beat Cycles by the margin
+// the plan assumes, the plan is wrong and it is better to find that out in one
+// file than in twenty.
 //
-// The shape that buys that margin:
+// The shape it establishes is the part meant to last:
 //
 //   read -> build one BVH -> rasterize the low-poly's UVs once -> trace
 //
@@ -480,7 +480,7 @@ inline uint32_t hash(uint32_t x) {
 // normal is parallel to it, which on a real model is a whole flat face going
 // wrong at once.
 inline void basis(Vec3 n, Vec3& t, Vec3& b) {
-    const float sign = std::copysign(1.0f, n.z);
+    const float sign = n.z >= 0.0f ? 1.0f : -1.0f;
     const float a = -1.0f / (sign + n.z);
     const float d = n.x * n.y * a;
     t = {1.0f + sign * n.x * n.x * a, sign * d, -sign * n.x};
@@ -610,11 +610,13 @@ struct Projection {
     std::vector<Vec3> position;
     std::vector<Vec3> normal;
     std::vector<uint8_t> landed;
+    std::vector<float> flip_sign;
 
     void reset(size_t texels) {
         position.assign(texels, Vec3{});
         normal.assign(texels, Vec3{});
         landed.assign(texels, 0);
+        flip_sign.assign(texels, 1.0f);
     }
 };
 
@@ -647,28 +649,33 @@ struct AOOptions {
     }
 };
 
-// The curvature range mapped onto 0..1. Outside it the map clamps.
-struct CurvatureRange {
+// Curvature tonemapping range and post-bake seam-aware smoothing passes.
+struct CurvatureOptions {
     float low = -1.0f;
     float high = 1.0f;
+    uint32_t iterations = 0;  // edge-preserving bilateral passes
+    uint32_t smooth = 0;      // plain 3x3 Gaussian blur passes
 };
 
-// Interpolated high-poly normal at a hit, and flipped to face the ray that
-// found it. A sculpt is not reliably wound outward, so a hit can be the back
-// of a face; shading from an inward normal starts the AO underground.
-Vec3 hit_normal(const Scene& scene, const std::vector<uint32_t>& indices,
-                uint32_t triangle, float u, float v, Vec3 direction) {
+// Range width for the edge-preserving bilateral curvature pass (in 0..1 map
+// units): small triangle ripples (< 0.05) average out while real creases (> 0.15)
+// stay sharp. Shared by GPU and CPU.
+constexpr float kCurvatureBilateralSigma = 0.06f;
+
+// Interpolated vertex normal at a hit on the traced mesh (high-poly or
+// self-bake low-poly).
+Vec3 raw_hit_normal(const std::vector<float>& normals,
+                    const std::vector<uint32_t>& indices,
+                    uint32_t triangle, float u, float v) {
     const uint32_t tri = triangle * 3;
     const float w = 1.0f - u - v;
-    const float* n = scene.high_nrm.data();
+    const float* n = normals.data();
     const uint32_t a = indices[tri + 0], b = indices[tri + 1], c = indices[tri + 2];
-    Vec3 normal = normalize({
+    return normalize({
         n[a * 3 + 0] * w + n[b * 3 + 0] * u + n[c * 3 + 0] * v,
         n[a * 3 + 1] * w + n[b * 3 + 1] * u + n[c * 3 + 1] * v,
         n[a * 3 + 2] * w + n[b * 3 + 2] * u + n[c * 3 + 2] * v,
     });
-    if (dot(normal, direction) > 0.0f) normal = normal * -1.0f;
-    return normal;
 }
 
 // --- projection (CPU) ---------------------------------------------------------
@@ -678,7 +685,9 @@ Vec3 hit_normal(const Scene& scene, const std::vector<uint32_t>& indices,
 // produces a plausible image with every cavity displaced.
 
 void project_cpu(const CpuBVH& bvh, const Scene& scene,
-                 const std::vector<uint32_t>& indices, const GBuffer& gbuffer,
+                 const std::vector<uint32_t>& indices,
+                 const std::vector<float>& trace_normals,
+                 const GBuffer& gbuffer,
                  float extrusion, float ray_distance, Projection& out) {
     const uint32_t size = gbuffer.size;
     const bool has_high = scene.has_high();
@@ -692,6 +701,7 @@ void project_cpu(const CpuBVH& bvh, const Scene& scene,
                 out.position[texel] = gbuffer.position[texel];
                 out.normal[texel] = gbuffer.normal[texel];
                 out.landed[texel] = 1;
+                out.flip_sign[texel] = 1.0f;
                 continue;
             }
 
@@ -710,14 +720,17 @@ void project_cpu(const CpuBVH& bvh, const Scene& scene,
                 out.position[texel] = point;
                 out.normal[texel] = normal;
                 out.landed[texel] = 0;
+                out.flip_sign[texel] = 1.0f;
                 continue;
             }
 
             out.position[texel] = start + direction * ray.hit.t;
-            out.normal[texel] =
-                hit_normal(scene, indices, ray.hit.prim, ray.hit.u, ray.hit.v,
-                           direction);
+            const Vec3 raw_n = raw_hit_normal(trace_normals, indices,
+                                              ray.hit.prim, ray.hit.u, ray.hit.v);
+            const float flip_sign = dot(raw_n, direction) > 0.0f ? -1.0f : 1.0f;
+            out.normal[texel] = raw_n * flip_sign;
             out.landed[texel] = 1;
+            out.flip_sign[texel] = flip_sign;
         }
     });
 }
@@ -784,13 +797,142 @@ void surface_cpu(const GBuffer& gbuffer, const Projection& projection,
 
 // --- curvature (CPU) ----------------------------------------------------------
 //
-// See the `curvature` kernel for what this measures and why it is per texel
-// rather than per vertex. In short: a vertex-based curvature can only be as
-// detailed as the mesh is dense, and this one is bounded by the map instead.
+// Exact twin of the GPU `curvature` and `curvature_filter` kernels: 3D
+// world-space disc probes on the traced BVH, followed by optional seam-aware
+// bilateral and Gaussian smoothing passes.
 
-void curvature_cpu(const GBuffer& gbuffer, const Projection& projection,
-                   float scale, const CurvatureRange& range, Maps& maps) {
+inline bool probe_surface_cpu(
+    const CpuBVH& bvh, const std::vector<uint32_t>& indices,
+    const std::vector<float>& trace_normals,
+    Vec3 p, Vec3 n, Vec3 u_dir, float r, float eps, float flip_sign,
+    Vec3& out_p, Vec3& out_n)
+{
+    const Vec3 q = p + u_dir * r;
+    const float reach = std::fmax(r * 1.5f, eps * 4.0f);
+    const float lift = std::fmax(eps, r * 0.01f);
+
+    const Vec3 d_down = safe_direction(normalize(flip(n) - u_dir * 0.35f));
+    const Vec3 o_down = q + n * lift;
+    Ray r_down(bvhvec3(o_down.x, o_down.y, o_down.z),
+               bvhvec3(d_down.x, d_down.y, d_down.z), reach);
+    bvh.Intersect(r_down);
+    const bool hit_down = r_down.hit.t < reach;
+
+    const Vec3 d_up = safe_direction(normalize(n - u_dir * 0.35f));
+    const Vec3 o_up = q - n * lift;
+    const float up_reach = hit_down ? std::fmin(reach, r_down.hit.t) : reach;
+    Ray r_up(bvhvec3(o_up.x, o_up.y, o_up.z),
+             bvhvec3(d_up.x, d_up.y, d_up.z), up_reach);
+    bvh.Intersect(r_up);
+    const bool hit_up = r_up.hit.t < up_reach;
+
+    if (!hit_down && !hit_up) return false;
+
+    const bool pick_up = hit_up && (!hit_down || r_up.hit.t < r_down.hit.t);
+    const Ray& best = pick_up ? r_up : r_down;
+    const Vec3 best_o = pick_up ? o_up : o_down;
+    const Vec3 best_d = pick_up ? d_up : d_down;
+
+    const Vec3 hp = best_o + best_d * best.hit.t;
+    const Vec3 hn = raw_hit_normal(trace_normals, indices, best.hit.prim,
+                                   best.hit.u, best.hit.v) * flip_sign;
+    if (dot(hn, n) < -0.25f) return false;
+
+    out_p = hp;
+    out_n = hn;
+    return true;
+}
+
+void curvature_filter_cpu(const GBuffer& gbuffer, const Projection& projection,
+                          const std::vector<float>& input,
+                          std::vector<float>& output,
+                          int step, float sigma, float min_step) {
     const uint32_t size = gbuffer.size;
+    const int isize = int(size);
+    const int stride = step > 1 ? step : 1;
+    const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+
+    parallel_rows(size, [&](uint32_t y) {
+        const int iy = int(y);
+        for (int ix = 0; ix < isize; ++ix) {
+            const size_t texel = size_t(iy) * size + size_t(ix);
+            float* dst = &output[texel * 4];
+            if (!gbuffer.valid[texel]) {
+                dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+                continue;
+            }
+
+            const float center = input[texel * 4];
+            const Vec3 p = projection.position[texel];
+
+            float local_step = 1e30f;
+            const int cx[4] = {-1, 1, 0, 0};
+            const int cy[4] = {0, 0, -1, 1};
+            for (int i = 0; i < 4; ++i) {
+                const int nx = ix + cx[i];
+                const int ny = iy + cy[i];
+                if (nx < 0 || ny < 0 || nx >= isize || ny >= isize) continue;
+                const size_t nidx = size_t(ny) * size + size_t(nx);
+                if (!gbuffer.valid[nidx]) continue;
+                const Vec3 delta = projection.position[nidx] - p;
+                const float d = std::sqrt(dot(delta, delta));
+                if (d > 1e-9f && d < local_step) local_step = d;
+            }
+            if (local_step >= 1e29f) {
+                dst[0] = dst[1] = dst[2] = center;
+                dst[3] = 1.0f;
+                continue;
+            }
+
+            const float seam_limit =
+                std::fmax(local_step * float(stride) * 6.0f, min_step);
+            float sum = 0.0f;
+            float wsum = 0.0f;
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int ny = iy + dy * stride;
+                if (ny < 0 || ny >= isize) continue;
+                const float wy = dy == 0 ? 2.0f : 1.0f;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int nx = ix + dx * stride;
+                    if (nx < 0 || nx >= isize) continue;
+                    const size_t nidx = size_t(ny) * size + size_t(nx);
+                    if (!gbuffer.valid[nidx]) continue;
+                    if (dx != 0 || dy != 0) {
+                        if (stride > 1) {
+                            const int mx = ix + (dx * stride) / 2;
+                            const int my = iy + (dy * stride) / 2;
+                            if (!gbuffer.valid[size_t(my) * size + size_t(mx)]) {
+                                continue;
+                            }
+                        }
+                        const Vec3 delta = projection.position[nidx] - p;
+                        if (std::sqrt(dot(delta, delta)) > seam_limit) continue;
+                    }
+                    const float v = input[nidx * 4];
+                    float w = wy * (dx == 0 ? 2.0f : 1.0f);
+                    if (inv_sigma > 0.0f) {
+                        const float diff = (v - center) * inv_sigma;
+                        w *= std::exp(-diff * diff);
+                    }
+                    sum += v * w;
+                    wsum += w;
+                }
+            }
+            const float out = wsum > 0.0f ? (sum / wsum) : center;
+            dst[0] = dst[1] = dst[2] = out;
+            dst[3] = 1.0f;
+        }
+    });
+}
+
+void curvature_cpu(const CpuBVH& bvh, const std::vector<uint32_t>& indices,
+                   const std::vector<float>& trace_normals,
+                   const GBuffer& gbuffer, const Projection& projection,
+                   uint32_t samples, float radius, float epsilon,
+                   const CurvatureOptions& options, Maps& maps) {
+    const uint32_t size = gbuffer.size;
+    const uint32_t pairs = samples < 8u ? 4u : ((samples + 1u) >> 1);
+    const float min_len2 = std::fmax(epsilon * epsilon * 4.0f, 1e-12f);
 
     parallel_rows(size, [&](uint32_t y) {
         for (uint32_t x = 0; x < size; ++x) {
@@ -798,43 +940,92 @@ void curvature_cpu(const GBuffer& gbuffer, const Projection& projection,
             if (!gbuffer.valid[texel]) continue;
 
             float* pixel = &maps.curvature[texel * 4];
-            pixel[0] = pixel[1] = pixel[2] = 0.5f;
-            pixel[3] = 1.0f;
-
-            if (x == 0 || y == 0 || x + 1 >= size || y + 1 >= size) continue;
-
-            const size_t left = texel - 1, right = texel + 1;
-            const size_t down = texel - size, up = texel + size;
-            if (!gbuffer.valid[left] || !gbuffer.valid[right] ||
-                !gbuffer.valid[down] || !gbuffer.valid[up]) {
+            if (!projection.landed[texel] || radius <= 0.0f) {
+                pixel[0] = pixel[1] = pixel[2] = 0.5f;
+                pixel[3] = 1.0f;
                 continue;
             }
 
-            const Vec3 du = projection.position[right] - projection.position[left];
-            const Vec3 dv = projection.position[up] - projection.position[down];
-            const float lu = std::sqrt(dot(du, du));
-            const float lv = std::sqrt(dot(dv, dv));
-            const float step = std::fmin(lu, lv);
+            const Vec3 p = projection.position[texel];
+            const Vec3 n = projection.normal[texel];
+            const float flip_sign = projection.flip_sign[texel];
 
-            // A UV seam is adjacent in the map and metres away on the model.
-            if (lu < 1e-9f || lv < 1e-9f || std::fmax(lu, lv) > step * 8.0f) {
-                continue;
+            Vec3 t, b;
+            basis(n, t, b);
+
+            const uint32_t scramble = hash(uint32_t(texel) * 0x9e3779b9u);
+            float accum = 0.0f;
+            uint32_t count = 0u;
+
+            for (uint32_t k = 0u; k < pairs; ++k) {
+                const float u1 = (float(k) + 0.5f) / float(pairs);
+                const float u2 = radical_inverse(k, scramble);
+                const float r = radius * std::sqrt(0.15f + 0.85f * u1);
+                const float phi = 3.1415926535897932f * u2;
+                const Vec3 u_dir = t * std::cos(phi) + b * std::sin(phi);
+
+                Vec3 p_pos, n_pos, p_neg, n_neg;
+                const bool ok_pos = probe_surface_cpu(
+                    bvh, indices, trace_normals, p, n, u_dir, r, epsilon,
+                    flip_sign, p_pos, n_pos);
+                const bool ok_neg = probe_surface_cpu(
+                    bvh, indices, trace_normals, p, n, u_dir * -1.0f, r, epsilon,
+                    flip_sign, p_neg, n_neg);
+
+                if (ok_pos && ok_neg) {
+                    const Vec3 dp = p_pos - p_neg;
+                    const float len2 = dot(dp, dp);
+                    if (len2 > min_len2) {
+                        accum += dot(n_pos - n_neg, dp) / len2;
+                        ++count;
+                    }
+                } else if (ok_pos) {
+                    const Vec3 dp = p_pos - p;
+                    const float len2 = dot(dp, dp);
+                    if (len2 > min_len2) {
+                        accum += dot(n_pos - n, dp) / len2;
+                        ++count;
+                    }
+                } else if (ok_neg) {
+                    const Vec3 dp = p_neg - p;
+                    const float len2 = dot(dp, dp);
+                    if (len2 > min_len2) {
+                        accum += dot(n_neg - n, dp) / len2;
+                        ++count;
+                    }
+                }
             }
 
-            const Vec3 dn_u = projection.normal[right] - projection.normal[left];
-            const Vec3 dn_v = projection.normal[up] - projection.normal[down];
-            const float ku = dot(dn_u, du * (1.0f / lu)) / lu;
-            const float kv = dot(dn_v, dv * (1.0f / lv)) / lv;
-
-            const float mean = (ku + kv) * 0.5f * scale;
-            const float span = range.high - range.low;
+            const float mean = count > 0u ? (accum / float(count)) * radius : 0.0f;
+            const float span = options.high - options.low;
             const float encoded =
                 span > 1e-6f
-                    ? std::fmin(1.0f, std::fmax(0.0f, (mean - range.low) / span))
+                    ? std::fmin(1.0f, std::fmax(0.0f, (mean - options.low) / span))
                     : 0.5f;
             pixel[0] = pixel[1] = pixel[2] = encoded;
+            pixel[3] = 1.0f;
         }
     });
+
+    if (options.iterations == 0u && options.smooth == 0u) return;
+
+    std::vector<float> scratch(maps.curvature.size(), 0.0f);
+    const float min_step = epsilon * 10.0f;
+    // Progressive multi-scale stride (1, 2, 3, ...) so a handful of iterations
+    // actually spans multi-texel polygon facets at 1K-4K without checkerboard
+    // aliasing (pass k only widens after passes 0..k-1 have smoothed below it).
+    for (uint32_t pass = 0u; pass < options.iterations; ++pass) {
+        const int stride = int(std::min(pass + 1u, 6u));
+        curvature_filter_cpu(gbuffer, projection, maps.curvature, scratch,
+                             stride, kCurvatureBilateralSigma, min_step);
+        maps.curvature.swap(scratch);
+    }
+    for (uint32_t pass = 0u; pass < options.smooth; ++pass) {
+        const int stride = int(std::min(pass + 1u, 8u));
+        curvature_filter_cpu(gbuffer, projection, maps.curvature, scratch,
+                             stride, 0.0f, min_step);
+        maps.curvature.swap(scratch);
+    }
 }
 
 // --- CPU backend -------------------------------------------------------------
@@ -979,10 +1170,12 @@ void trace_cpu(const CpuBVH& bvh, const GBuffer& gbuffer,
 
 bool trace_gpu(gpu::Device& device, const BVH_GPU& bvh, const Scene& scene,
                const std::vector<bvhvec4>& vertices,
-               const std::vector<uint32_t>& indices, const GBuffer& gbuffer,
+               const std::vector<uint32_t>& indices,
+               const std::vector<float>& trace_normals,
+               const GBuffer& gbuffer,
                uint32_t samples, uint32_t want, bool flip_green,
                const Reach& reach, const AOOptions& ao,
-               const CurvatureRange& curvature_range, Vec3 bbox_lo,
+               const CurvatureOptions& curvature_options, Vec3 bbox_lo,
                Vec3 bbox_span, float extrusion, float ray_distance,
                float height_range, float curvature_scale,
                const BVH_GPU* occlusion,
@@ -1012,17 +1205,19 @@ bool trace_gpu(gpu::Device& device, const BVH_GPU& bvh, const Scene& scene,
         tangents[i * 4 + 3] = gbuffer.sign[i];
     }
 
-    // High-poly normals, padded to float4 for the same reason.
-    std::vector<float> high_normals;
-    if (scene.has_high()) {
-        high_normals.assign(size_t(scene.header.high_verts) * 4, 0.0f);
-        for (size_t v = 0; v < scene.header.high_verts; ++v) {
-            high_normals[v * 4 + 0] = scene.high_nrm[v * 3 + 0];
-            high_normals[v * 4 + 1] = scene.high_nrm[v * 3 + 1];
-            high_normals[v * 4 + 2] = scene.high_nrm[v * 3 + 2];
+    // Traced mesh vertex normals (high-poly, or low-poly for self-bake),
+    // padded to float4 for the same reason.
+    std::vector<float> mesh_normals;
+    const size_t normal_verts = trace_normals.size() / 3;
+    if (normal_verts > 0) {
+        mesh_normals.assign(normal_verts * 4, 0.0f);
+        for (size_t v = 0; v < normal_verts; ++v) {
+            mesh_normals[v * 4 + 0] = trace_normals[v * 3 + 0];
+            mesh_normals[v * 4 + 1] = trace_normals[v * 3 + 1];
+            mesh_normals[v * 4 + 2] = trace_normals[v * 3 + 2];
         }
     } else {
-        high_normals.assign(4, 0.0f);
+        mesh_normals.assign(4, 0.0f);
     }
 
     const int slot_nodes =
@@ -1035,7 +1230,7 @@ bool trace_gpu(gpu::Device& device, const BVH_GPU& bvh, const Scene& scene,
     const int slot_verts =
         device.upload(vertices.data(), vertices.size() * sizeof(bvhvec4), error);
     const int slot_hnrm = device.upload(
-        high_normals.data(), high_normals.size() * sizeof(float), error);
+        mesh_normals.data(), mesh_normals.size() * sizeof(float), error);
     const int slot_pos =
         device.upload(positions.data(), positions.size() * sizeof(float), error);
     const int slot_nrm =
@@ -1219,20 +1414,69 @@ bool trace_gpu(gpu::Device& device, const BVH_GPU& bvh, const Scene& scene,
     }
 
     // --- 4. curvature ---
+    int slot_mc_out = slot_mc;
     if (want & pr2::kMapCurvature) {
         if (!device.prepare("curvature", error)) return false;
-        device.arg_buffer(0, slot_pos);
-        device.arg_buffer(1, slot_proj_pos);
-        device.arg_buffer(2, slot_proj_nrm);
-        device.arg_buffer(3, slot_mc);
-        device.arg_uint(5, uint32_t(texels));
-        device.arg_uint(6, gbuffer.size);
-        device.arg_float(7, curvature_scale);
-        device.arg_float(8, curvature_range.low);
-        device.arg_float(9, curvature_range.high);
+        device.arg_buffer(0, slot_nodes);
+        device.arg_buffer(1, slot_order);
+        device.arg_buffer(2, slot_tris);
+        device.arg_buffer(3, slot_verts);
+        device.arg_buffer(4, slot_hnrm);
+        device.arg_buffer(5, slot_pos);
+        device.arg_buffer(6, slot_proj_pos);
+        device.arg_buffer(7, slot_proj_nrm);
+        device.arg_buffer(8, slot_mc);
+        device.arg_uint(10, uint32_t(texels));
+        device.arg_uint(11, samples);
+        device.arg_float(12, curvature_scale);
+        device.arg_float(13, reach.epsilon);
+        device.arg_float(14, curvature_options.low);
+        device.arg_float(15, curvature_options.high);
         for (size_t first = 0; first < texels; first += band) {
-            device.arg_uint(4, uint32_t(first));
+            device.arg_uint(9, uint32_t(first));
             if (!device.launch(std::min(band, texels - first), error)) return false;
+        }
+
+        const uint32_t total_passes =
+            curvature_options.iterations + curvature_options.smooth;
+        if (total_passes > 0u) {
+            const int slot_mc_tmp = device.allocate(out_bytes, error);
+            if (slot_mc_tmp < 0) return false;
+
+            int src = slot_mc;
+            int dst = slot_mc_tmp;
+            const float min_step = reach.epsilon * 10.0f;
+
+            auto run_filter = [&](int stride, float sigma) -> bool {
+                if (!device.prepare("curvature_filter", error)) return false;
+                device.arg_buffer(0, slot_pos);
+                device.arg_buffer(1, slot_proj_pos);
+                device.arg_buffer(2, src);
+                device.arg_buffer(3, dst);
+                device.arg_uint(5, uint32_t(texels));
+                device.arg_uint(6, gbuffer.size);
+                device.arg_uint(7, uint32_t(stride));
+                device.arg_float(8, sigma);
+                device.arg_float(9, min_step);
+                for (size_t first = 0; first < texels; first += band) {
+                    device.arg_uint(4, uint32_t(first));
+                    if (!device.launch(std::min(band, texels - first), error)) {
+                        return false;
+                    }
+                }
+                std::swap(src, dst);
+                return true;
+            };
+
+            for (uint32_t pass = 0u; pass < curvature_options.iterations; ++pass) {
+                const int stride = int(std::min(pass + 1u, 6u));
+                if (!run_filter(stride, kCurvatureBilateralSigma)) return false;
+            }
+            for (uint32_t pass = 0u; pass < curvature_options.smooth; ++pass) {
+                const int stride = int(std::min(pass + 1u, 8u));
+                if (!run_filter(stride, 0.0f)) return false;
+            }
+            slot_mc_out = src;
         }
     }
 
@@ -1249,7 +1493,7 @@ bool trace_gpu(gpu::Device& device, const BVH_GPU& bvh, const Scene& scene,
         {pr2::kMapPosition, slot_mpos, &maps.position},
         {pr2::kMapNormal, slot_mnrm, &maps.normal},
         {pr2::kMapHeight, slot_mh, &maps.height},
-        {pr2::kMapCurvature, slot_mc, &maps.curvature},
+        {pr2::kMapCurvature, slot_mc_out, &maps.curvature},
     };
     for (const Wanted& entry : outputs) {
         if (!(want & entry.bit)) continue;
@@ -1301,6 +1545,7 @@ static int run(const std::vector<std::string>& argv) {
     // code path rather than two.
     std::vector<bvhvec4> vertices;
     std::vector<uint32_t> indices;
+    std::vector<float> trace_normals;
 
     if (scene.has_high()) {
         vertices.resize(scene.header.high_verts);
@@ -1311,14 +1556,19 @@ static int run(const std::vector<std::string>& argv) {
         }
         std::vector<float>().swap(scene.high_pos);
         indices = std::move(scene.high_idx);
+        trace_normals = std::move(scene.high_nrm);
     } else {
         const size_t corners = size_t(scene.header.low_tris) * 3;
         vertices.resize(corners);
         indices.resize(corners);
+        trace_normals.resize(corners * 3);
         for (size_t i = 0; i < corners; ++i) {
             const float* c = scene.low.data() + i * pr2::kLowCornerFloats;
             vertices[i] = bvhvec4(c[0], c[1], c[2], 0.0f);
             indices[i] = uint32_t(i);
+            trace_normals[i * 3 + 0] = c[3];
+            trace_normals[i * 3 + 1] = c[4];
+            trace_normals[i * 3 + 2] = c[5];
         }
     }
 
@@ -1432,13 +1682,23 @@ static int run(const std::vector<std::string>& argv) {
             (scene.header.flags & pr2::kFlagAOIgnoreBackface) != 0;
     }
 
-    CurvatureRange curvature_range;
+    CurvatureOptions curvature_options;
     {
         const float low = scene.header.params[pr2::kParamCurvatureLow];
         const float high = scene.header.params[pr2::kParamCurvatureHigh];
         if (high - low > 1e-6f) {
-            curvature_range.low = low;
-            curvature_range.high = high;
+            curvature_options.low = low;
+            curvature_options.high = high;
+        }
+        const float iters = scene.header.params[pr2::kParamCurvatureIterations];
+        const float smooth = scene.header.params[pr2::kParamCurvatureSmooth];
+        if (iters > 0.5f) {
+            curvature_options.iterations =
+                uint32_t(std::fmin(iters + 0.5f, 64.0f));
+        }
+        if (smooth > 0.5f) {
+            curvature_options.smooth =
+                uint32_t(std::fmin(smooth + 0.5f, 32.0f));
         }
     }
 
@@ -1472,10 +1732,10 @@ static int run(const std::vector<std::string>& argv) {
             occ_bvh.Build(occ_vertices.data(), occ_indices.data(), occ_triangles);
         }
 
-        if (!trace_gpu(device, bvh, scene, vertices, indices, gbuffer, samples,
-                       want, flip_green, reach, ao, curvature_range, bbox_lo,
-                       bbox_span, extrusion, ray_distance, height_range,
-                       curvature_scale,
+        if (!trace_gpu(device, bvh, scene, vertices, indices, trace_normals,
+                       gbuffer, samples, want, flip_green, reach, ao,
+                       curvature_options, bbox_lo, bbox_span, extrusion,
+                       ray_distance, height_range, curvature_scale,
                        occluded_by_others ? &occ_bvh : nullptr, occ_vertices,
                        occ_indices, maps, error)) {
             std::printf("ERROR %s\n", error.c_str());
@@ -1497,8 +1757,8 @@ static int run(const std::vector<std::string>& argv) {
 
         Projection projection;
         projection.reset(size_t(size) * size);
-        project_cpu(bvh, scene, indices, gbuffer, extrusion, ray_distance,
-                    projection);
+        project_cpu(bvh, scene, indices, trace_normals, gbuffer, extrusion,
+                    ray_distance, projection);
         {
             size_t covered = 0, hits = 0;
             for (size_t i = 0; i < projection.landed.size(); ++i) {
@@ -1530,8 +1790,9 @@ static int run(const std::vector<std::string>& argv) {
         surface_cpu(gbuffer, projection, want, flip_green, bbox_lo, bbox_span,
                     height_range, maps);
         if (want & pr2::kMapCurvature) {
-            curvature_cpu(gbuffer, projection, curvature_scale,
-                          curvature_range, maps);
+            curvature_cpu(bvh, indices, trace_normals, gbuffer, projection,
+                          samples, curvature_scale, reach.epsilon,
+                          curvature_options, maps);
         }
     }
 

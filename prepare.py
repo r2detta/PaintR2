@@ -12,7 +12,7 @@ PaintR2 now stands on:
 2. **Every material slot becomes a PaintR2 material, in place.** A model with
    no material at all gets `<ObjectName>_Paint`. A model that already has
    materials keeps their names: `Body` stays `Body`, and what changes is what
-   is inside it.
+   is inside it (D143).
 
 That second half is destructive and is meant to be. The old behaviour made a
 `Body_paint` copy and swapped the slot, which kept the original safe but gave
@@ -101,7 +101,7 @@ def ensure_image(name, resolution, color, colorspace='sRGB', tiles=None):
     storage.adopt_new_image(image)
 
     # Before the memfile step of whatever made it: written with the tags of
-    # its creation, it would lose its first strokes to a later Ctrl+Z.
+    # its creation, it would lose its first strokes to a later Ctrl+Z (D182).
     from . import history
 
     history.guard_images([image])
@@ -151,15 +151,153 @@ def extend_tiles(material):
     return added
 
 
-def unique_image_name(base):
-    """A name no existing image holds, for when reuse is *not* wanted."""
-    if base not in bpy.data.images:
-        return base
+_MAX_ID_BYTES = 63
+
+
+def _truncate_utf8(text, max_bytes):
+    """Trim `text` from the right so its UTF-8 encoding fits in `max_bytes`."""
+    if max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    while text and len(text.encode("utf-8")) > max_bytes:
+        text = text[:-1]
+    return text
+
+
+def _unique_id_name(collection, base, skip=None, suffix=""):
+    """A 63-byte-safe unique name in `collection`, preserving `suffix`."""
+    def available(candidate):
+        existing = collection.get(candidate)
+        return existing is None or (skip is not None and existing == skip)
+
+    suffix_bytes = len(suffix.encode("utf-8"))
+    first = _truncate_utf8(base, _MAX_ID_BYTES - suffix_bytes) + suffix
+    if available(first):
+        return first
 
     index = 2
-    while f"{base} {index}" in bpy.data.images:
+    while True:
+        tail = f"{suffix} {index}"
+        candidate = _truncate_utf8(base, _MAX_ID_BYTES - len(tail.encode("utf-8"))) + tail
+        if available(candidate):
+            return candidate
         index += 1
-    return f"{base} {index}"
+
+
+def unique_image_name(base, skip=None, suffix=""):
+    """A name no existing image holds, for when reuse is *not* wanted."""
+    return _unique_id_name(bpy.data.images, base, skip=skip, suffix=suffix)
+
+
+def _unique_node_group_name(base, skip=None):
+    return _unique_id_name(bpy.data.node_groups, base, skip=skip)
+
+
+def sync_layer_names(material, layer):
+    """Rename datablocks owned exclusively by `layer` to follow `layer.name`.
+
+    Covers `PAINT` image, `mask_image`, `PAINT` effect images on both stacks,
+    and PaintR2-owned custom procedural node trees. Shared datablocks used by
+    another layer are left untouched. Returns True if anything was renamed.
+    """
+    if material is None or layer is None:
+        return False
+
+    from . import history
+    from . import maskpack
+    from . import nodegen
+    from . import procedural
+
+    target_ptr = layer.as_pointer()
+    shared_images = set()
+    shared_trees = set()
+
+    for other_mat in bpy.data.materials:
+        doc = getattr(other_mat, "paintr2", None)
+        if doc is None:
+            continue
+        for other in doc.layers:
+            if other.as_pointer() == target_ptr:
+                continue
+            if other.image is not None:
+                shared_images.add(other.image.as_pointer())
+            if other.mask_image is not None:
+                shared_images.add(other.mask_image.as_pointer())
+            for stack in (other.effects, other.mask_effects):
+                for effect in stack:
+                    if effect.effect_type == 'PAINT' and effect.image is not None:
+                        shared_images.add(effect.image.as_pointer())
+            if other.procedural.node_tree is not None:
+                shared_trees.add(other.procedural.node_tree.as_pointer())
+            if other.mask_procedural.node_tree is not None:
+                shared_trees.add(other.mask_procedural.node_tree.as_pointer())
+
+    changed = False
+
+    def rename_image(image, base, suffix):
+        nonlocal changed
+        if image is None or image.as_pointer() in shared_images:
+            return
+        wanted = unique_image_name(base, skip=image, suffix=suffix)
+        if image.name == wanted:
+            return
+        old_name = image.name
+        image.name = wanted
+        actual_name = image.name
+        if actual_name == old_name:
+            return
+        maskpack.rename_image(old_name, actual_name)
+        history.rename_image(old_name, actual_name)
+        changed = True
+
+    def rename_tree(tree, label):
+        nonlocal changed
+        if tree is None or tree.as_pointer() in shared_trees:
+            return
+        if not tree.name.startswith("PaintR2 Custom "):
+            return
+        wanted = _unique_node_group_name(
+            procedural.custom_tree_name(material, label), skip=tree
+        )
+        if tree.name == wanted:
+            return
+        old_name = tree.name
+        tree.name = wanted
+        if tree.name != old_name:
+            changed = True
+
+    prefix = f"{material.name}_{layer.name}"
+    if layer.layer_type == 'PAINT':
+        rename_image(layer.image, prefix, "")
+    rename_image(layer.mask_image, prefix, "_mask")
+    for effect in layer.effects:
+        if effect.effect_type == 'PAINT':
+            rename_image(effect.image, prefix, "_color_paint")
+    for effect in layer.mask_effects:
+        if effect.effect_type == 'PAINT':
+            rename_image(effect.image, prefix, "_mask_paint")
+
+    if layer.layer_type == 'PROCEDURAL':
+        rename_tree(layer.procedural.node_tree, layer.name)
+    if layer.mask_procedural.node_tree is not None:
+        rename_tree(layer.mask_procedural.node_tree, f"{layer.name} Mask")
+
+    group = nodegen.find_group(material)
+    if group is not None:
+        for node in group.nodes:
+            if node.bl_idname != 'ShaderNodeTexImage' or node.image is None:
+                continue
+            if node.image.as_pointer() in shared_images:
+                continue
+            if layer.mask_image is not None and node.image == layer.mask_image:
+                node.label = f"{layer.name} mask"
+            elif (layer.layer_type == 'PAINT'
+                  and layer.image is not None
+                  and node.image == layer.image):
+                node.label = f"{layer.name} base_color"
+
+    return changed
 
 
 def base_image_name(material):
@@ -184,7 +322,7 @@ def seed_document(material, resolution, color, use_udim=False, tiles=None):
     """Give `material` a stack with one base paint layer, if it has none.
 
     `use_udim` only counts the moment the material becomes a PaintR2 material.
-    A document that already is one keeps what it was given then.
+    A document that already is one keeps what it was given then (D181).
     """
     document = material.paintr2
     if not document.is_paint and not len(document.layers):
@@ -378,7 +516,7 @@ def prepare_objects(objects, resolution, color, context=None, use_udim=False,
     for a model that is not in the set would be a texture set the window
     never shows.
 
-    What puts a model in the set is the marker. `use_collection` also
+    What puts a model in the set is the marker (D185). `use_collection` also
     gathers the models in `Paint`, which is where they were before the marker
     existed; without it they stay where they are in the outliner.
     """

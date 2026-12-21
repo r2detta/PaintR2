@@ -8,7 +8,7 @@ A spacious saturation/value field, horizontal hue rail and separate channel
 tracks keep the colour itself prominent. All controls share geometry between
 drawing and hit testing, and follow Blender's theme and UI scale.
 
-**The data is linear, everything on screen is sRGB.** The colours this
+**The data is linear, everything on screen is sRGB (D168).** The colours this
 picker edits are Blender `COLOR` properties -- scene linear, which is what the
 nodes, the bake and the brush read. What the user sees and touches is sRGB:
 the square, the hue rail, the R/G/B sliders and their numbers, the hex code,
@@ -338,16 +338,20 @@ class ColorPicker(Widget):
             # instruction to become black.
             self.request_redraw()
 
-    def _open_hex_field(self):
+    def _open_hex_field(self, press_x=None):
         x, y, width, height = self._bottom_row()[1]
-        self.hex_field.open_at(x, y, width, height, self.hex_code(), over=self)
+        self.hex_field.open_at(
+            x, y, width, height, self.hex_code(), over=self, press_x=press_x
+        )
 
-    def _open_channel_field(self, channel):
+    def _open_channel_field(self, channel, press_x=None):
         index = "RGBA".index(channel)
         x, y, width, height = self._slider_rects()[index]
         self._editing_channel = channel
-        self.channel_field.open_at(x + width - self.px(46), y, self.px(46), height,
-                                   f"{self.srgba()[index]:.3f}", over=self)
+        self.channel_field.open_at(
+            x + width - self.px(46), y, self.px(46), height,
+            f"{self.srgba()[index]:.3f}", over=self, press_x=press_x,
+        )
 
     def _on_channel_committed(self, text):
         try:
@@ -364,10 +368,33 @@ class ColorPicker(Widget):
         self.sampling = True
         self.request_redraw()
 
+    def _is_viewport_spot(self, x, y):
+        """True when `(x, y)` shows the live 3D viewport rather than UI chrome."""
+        if self.root is None or not self.root.viewport.contains(x, y):
+            return False
+        for overlay in self.root._overlays:
+            if overlay is self:
+                break
+            if overlay.contains(x, y):
+                return False
+        return True
+
     def _take_sample(self, mouse_x, mouse_y):
-        """Remember where to read, and let the next draw pass do the reading."""
-        self._sample_at = (int(mouse_x), int(mouse_y))
+        """Sample directly from the 3D viewport when available, else defer to draw."""
+        spot = (int(mouse_x), int(mouse_y))
         self.sampling = False
+
+        if (
+            self._is_viewport_spot(*spot)
+            and self.root.on_sample_viewport is not None
+        ):
+            color = self.root.on_sample_viewport(*spot)
+            if color is not None:
+                self._sample_at = None
+                self._set_srgb(tuple(min(1.0, max(0.0, float(c))) for c in color[:3]))
+                return
+
+        self._sample_at = spot
         self.request_redraw()
 
     def _resolve_sample(self):
@@ -391,7 +418,7 @@ class ColorPicker(Widget):
         if color is None:
             return
 
-        self._set_srgb(tuple(color[:3]))
+        self._set_srgb(tuple(min(1.0, max(0.0, float(c))) for c in color[:3]))
 
     def _set_channel(self, channel, amount):
         red, green, blue = self.srgb()
@@ -637,10 +664,10 @@ class ColorPicker(Widget):
                 self._arm_sampler()
                 return True
             if zone == 'HEX':
-                self._open_hex_field()
+                self._open_hex_field(press_x=event.mouse_x)
                 return True
             if zone is not None and zone.startswith('VALUE_'):
-                self._open_channel_field(zone[-1])
+                self._open_channel_field(zone[-1], press_x=event.mouse_x)
                 return True
             if zone is not None:
                 self._dragging = zone

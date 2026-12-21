@@ -129,13 +129,14 @@ def _names(names):
 
 
 def _resync_session(context):
-    """Bring the open window's isolation and fade back in step with the set."""
-    from .. import isolation, session
+    """Bring the open window's isolation, proxy and fade back in step."""
+    from .. import isolation, proxy, session
 
     if not session.state.is_open:
         return
 
     isolation.isolate(context)
+    proxy.sync(context, force=True)
     isolation.sync_fade(context)
     session.tag_redraw()
 

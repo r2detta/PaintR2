@@ -557,7 +557,7 @@ def linear_gradient_rect(x, y, width, height, bottom_left, bottom_right, top_rig
     With `encode` the corners are linear and every pixel is encoded to sRGB
     for display; without it the corners already are display values and are
     blended as they are -- what the colour picker draws, since it works in
-    sRGB.
+    sRGB (D168).
     """
     sh = _linear_gradient_shader.get(bool(encode))
     if sh is None:

@@ -29,6 +29,8 @@ class SessionState:
         "modal_running",
         "root",
         "closing",
+        "proxy_signature",
+        "pre_proxy_active_name",
     )
 
     def __init__(self):
@@ -43,7 +45,7 @@ class SessionState:
         # it, and the pointer stops resolving the moment they do.
         self.shader_area_ptr = 0
         # The PaintR2 workspace the window was switched to, the one it came
-        # from, and the object mode it was in -- what Close gives back.
+        # from, and the object mode it was in -- what Close gives back (D166).
         self.workspace_ptr = 0
         self.return_workspace_ptr = 0
         self.return_mode = ""
@@ -52,6 +54,10 @@ class SessionState:
         self.root = None
         # Guards against close() re-entering itself from the modal cancel path.
         self.closing = False
+        # Signature of the live paint proxy (active material + source names).
+        self.proxy_signature = None
+        # Object active before the paint proxy replaced it.
+        self.pre_proxy_active_name = ""
 
     @property
     def is_open(self):

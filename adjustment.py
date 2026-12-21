@@ -353,7 +353,7 @@ def applies_to(kind, channel, is_color=None):
         is_color = doc.channel_is_color(channel)
 
     # A normal is stored as a colour and means a direction: shifting its hue
-    # turns the surface somewhere nobody asked for.
+    # turns the surface somewhere nobody asked for (D94).
     if kind in COLOR_ONLY:
         return is_color and doc.channel_kind(channel) != 'NORMAL'
     return True

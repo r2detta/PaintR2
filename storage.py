@@ -5,9 +5,9 @@ The problem: a "generated" Blender image exists only in memory. Paint into it,
 save the .blend, reopen -- and the paint is gone, because Blender never wrote
 the pixels anywhere. Something has to give the image a home.
 
-The chosen approach is a hybrid: by default each layer is written as a PNG
-into a folder next to the .blend, and "Pack Layers" can pull them inside the
-.blend when a single self-contained file is wanted.
+D25 picked the hybrid: by default each layer is written as a PNG into a folder
+next to the .blend, and "Pack Layers" can pull them inside the .blend when a
+single self-contained file is wanted.
 
     my_project.blend
     my_project_paintr2/
@@ -72,6 +72,52 @@ def layer_images(material=None):
     return images
 
 
+def _is_managed_path(filepath, directory):
+    if not filepath or not directory:
+        return False
+    return (
+        os.path.realpath(os.path.dirname(bpy.path.abspath(filepath)))
+        == os.path.realpath(directory)
+    )
+
+
+def _needs_rename(image, directory):
+    if image.packed_file is not None or not directory or not image.filepath_raw:
+        return False
+    if not _is_managed_path(image.filepath_raw, directory):
+        return False
+    return os.path.basename(bpy.path.abspath(image.filepath_raw)) != _file_name(image)
+
+
+def _remove_old_files(old_path, new_path, image):
+    from . import udim
+
+    old_abs = bpy.path.abspath(old_path)
+    new_abs = bpy.path.abspath(new_path)
+    if old_abs == new_abs:
+        return
+    for other in bpy.data.images:
+        if other == image or not other.filepath_raw:
+            continue
+        if bpy.path.abspath(other.filepath_raw) == old_abs:
+            return
+    if image.source == 'TILED' and "<UDIM>" in old_abs:
+        for tile in udim.tiles_of(image):
+            old_tile = old_abs.replace("<UDIM>", str(tile))
+            new_tile = new_abs.replace("<UDIM>", str(tile))
+            if (old_tile != new_tile and os.path.isfile(old_tile)
+                    and os.path.isfile(new_tile)):
+                try:
+                    os.remove(old_tile)
+                except OSError:
+                    pass
+    elif os.path.isfile(old_abs) and os.path.isfile(new_abs):
+        try:
+            os.remove(old_abs)
+        except OSError:
+            pass
+
+
 def needs_saving(image):
     """True when losing this image would lose work."""
     if image.packed_file is not None:
@@ -84,7 +130,10 @@ def needs_saving(image):
         return True
     # A tile added to a UDIM image since it was written is in memory only, and
     # adding one does not make the image dirty (measured).
-    return image.source == 'TILED' and any(t.is_generated_tile for t in image.tiles)
+    if image.source == 'TILED' and any(t.is_generated_tile for t in image.tiles):
+        return True
+    directory = external_directory()
+    return directory is not None and _needs_rename(image, directory)
 
 
 def unsaved_images():
@@ -132,7 +181,11 @@ def save_all(only_needed=True):
             continue
 
         try:
-            saved.append(save_image(image, directory))
+            old_path = image.filepath_raw if _needs_rename(image, directory) else ""
+            new_path = save_image(image, directory)
+            saved.append(new_path)
+            if old_path:
+                _remove_old_files(old_path, new_path, image)
         except (RuntimeError, OSError) as error:
             failures.append(f"{image.name}: {error}")
 

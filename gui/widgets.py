@@ -1045,7 +1045,7 @@ class ListView(Widget):
                                                     event
         on_row_drag(index, delta_x)              -> a captured drag moved
         on_row_double_click(index, lx, ly)       -> rename, and such
-        on_reorder(from_index, gap_index, onto_index) -> a row was dropped
+        on_reorder(from_index, gap_index, onto_index, drag_y) -> a row was dropped
         on_empty_click(extend, span)             -> the space under the rows
         on_spring_open(index)                    -> a drag rested on a closed
                                                     container long enough
@@ -1144,6 +1144,9 @@ class ListView(Widget):
         # A list of plain rows says no to everything; one that nests says yes
         # to the rows that can hold others.
         self.drop_accepts = None
+        # (from_index, gap_index, drag_y) -> whether dropping into an adjacent
+        # gap still changes something (such as nesting into or out of a group).
+        self.drop_changes = None
         # (from_index) -> every row travelling with the drag. A list where a
         # drag can carry a selection says so here; without it only the row
         # under the pointer moves.
@@ -2096,6 +2099,7 @@ class ListView(Widget):
         dragging = self._dragging
         drop = self._drop_index
         onto = self._drop_onto
+        drag_y = self._drag_y
         double = self._press_double
 
         self._press_index = -1
@@ -2114,13 +2118,13 @@ class ListView(Widget):
             self._last_click_index = -1
 
             # Dropping into the gap directly above or below the row it came
-            # from is a no-op, not a move to the same place.
-            # Dropping into the gap directly above or below the row it came
-            # from is a no-op. Dropping *onto* a row never is: it says
-            # something about nesting that no gap can say.
+            # from is a no-op unless nesting changes. Dropping *onto* a row
+            # never is: it says something about nesting that no gap can say.
             moved = onto >= 0 or drop not in (index, index + 1)
+            if not moved and self.drop_changes is not None:
+                moved = bool(self.drop_changes(index, drop, drag_y))
             if moved and self.on_reorder is not None:
-                self.on_reorder(index, drop, onto)
+                self.on_reorder(index, drop, onto, drag_y)
                 # Where it went is the one thing the gesture cannot show: the
                 # block may have landed inside a group three rows away. The
                 # glow is what the eye follows back to it.
@@ -2159,11 +2163,14 @@ class TextField(Widget):
     active overlay first, which is the only way this widget can own the
     keyboard in a window where Blender's own keymaps are otherwise live.
 
-    There is no selection model -- a caret, arrow keys and backspace are what
-    renaming a layer needs, and anything more would be invented weight.
+    Supports caret navigation, Shift/click-drag/double-click/triple-click
+    selection, word jumps (Ctrl+Arrow), and clipboard copy/cut/paste
+    (Ctrl+A/C/X/V) through callbacks injected onto `root`.
     """
 
     PADDING = 5
+    DOUBLE_CLICK = 0.35
+    DOUBLE_CLICK_MOVE = 6
 
     # Keys that move the caret, as (type -> function of (caret, length)).
     _MOTION = {
@@ -2178,21 +2185,142 @@ class TextField(Widget):
         self.visible = False
         self.text = ""
         self.caret = 0
+        self.anchor = 0
+        self._scroll = 0.0
+        self._dragging = False
+        self._click_count = 0
+        self._last_click_time = 0.0
+        self._last_click_pos = (0, 0)
+        self._fallback_clipboard = ""
         self.on_commit = None
         self.on_cancel = None
 
+    # --- selection & clipboard --------------------------------------------
+
+    def _clamp_cursors(self):
+        limit = len(self.text)
+        self.caret = max(0, min(limit, int(self.caret)))
+        self.anchor = max(0, min(limit, int(self.anchor)))
+
+    def has_selection(self):
+        self._clamp_cursors()
+        return self.anchor != self.caret
+
+    def selection_range(self):
+        self._clamp_cursors()
+        if self.anchor <= self.caret:
+            return (self.anchor, self.caret)
+        return (self.caret, self.anchor)
+
+    def selected_text(self):
+        start, end = self.selection_range()
+        return self.text[start:end]
+
+    def select_all(self):
+        self.anchor = 0
+        self.caret = len(self.text)
+
+    def _clear_selection(self):
+        self.anchor = self.caret
+
+    def _delete_selection(self):
+        if not self.has_selection():
+            return False
+        start, end = self.selection_range()
+        self.text = self.text[:start] + self.text[end:]
+        self.caret = self.anchor = start
+        return True
+
+    def _replace_selection(self, replacement):
+        start, end = self.selection_range()
+        self.text = self.text[:start] + replacement + self.text[end:]
+        self.caret = self.anchor = start + len(replacement)
+
+    @staticmethod
+    def _char_class(ch):
+        if ch.isalnum() or ch == '_':
+            return 1
+        if ch.isspace():
+            return 0
+        return 2
+
+    def _word_bounds_at(self, index):
+        length = len(self.text)
+        if length == 0:
+            return (0, 0)
+        pivot = min(index, length - 1)
+        if index == length and length > 0:
+            pivot = length - 1
+        kind = self._char_class(self.text[pivot])
+        start = pivot
+        while start > 0 and self._char_class(self.text[start - 1]) == kind:
+            start -= 1
+        end = pivot + 1
+        while end < length and self._char_class(self.text[end]) == kind:
+            end += 1
+        return (start, end)
+
+    def _word_left(self, pos):
+        pos = max(0, min(len(self.text), pos))
+        while pos > 0 and self.text[pos - 1].isspace():
+            pos -= 1
+        if pos == 0:
+            return 0
+        kind = self._char_class(self.text[pos - 1])
+        while pos > 0 and self._char_class(self.text[pos - 1]) == kind:
+            pos -= 1
+        return pos
+
+    def _word_right(self, pos):
+        length = len(self.text)
+        pos = max(0, min(length, pos))
+        while pos < length and self.text[pos].isspace():
+            pos += 1
+        if pos == length:
+            return length
+        kind = self._char_class(self.text[pos])
+        while pos < length and self._char_class(self.text[pos]) == kind:
+            pos += 1
+        return pos
+
+    def _read_clipboard(self):
+        getter = getattr(self.root, "on_clipboard_get", None)
+        if getter is not None:
+            value = getter()
+            return "" if value is None else str(value)
+        return self._fallback_clipboard
+
+    def _write_clipboard(self, text):
+        self._fallback_clipboard = str(text)
+        setter = getattr(self.root, "on_clipboard_set", None)
+        if setter is not None:
+            setter(self._fallback_clipboard)
+
     # --- opening / closing -------------------------------------------------
 
-    def open_at(self, x, y, width, height, text="", over=None):
+    def open_at(self, x, y, width, height, text="", over=None, press_x=None):
         self.text = text
-        self.caret = len(text)
+        self._scroll = 0.0
+        self._dragging = False
+        self._click_count = 0
         self.set_rect(x, y, width, height)
         self.visible = True
         self.root.set_overlay(self, over=over)
+        if press_x is not None:
+            pos = self._caret_at(press_x)
+            self.caret = self.anchor = pos
+            self._dragging = True
+            self._click_count = 1
+            self._last_click_time = time.monotonic()
+            self._last_click_pos = (press_x, y + height // 2)
+        else:
+            self.caret = self.anchor = len(text)
+        self._ensure_caret_visible()
         self.request_redraw()
 
     def close(self):
         self.visible = False
+        self._dragging = False
         if self.root is not None:
             # Named rather than "the top one": this field can be opened over
             # another overlay, and closing it must not close that one too.
@@ -2213,12 +2341,33 @@ class TextField(Widget):
         if callback is not None:
             callback()
 
-    # --- drawing -----------------------------------------------------------
+    # --- scrolling & drawing -----------------------------------------------
 
     def _font_size(self):
         return self.px(theme.FONT_SIZE)
 
+    def _inner_width(self):
+        return max(1, self.width - self.px(self.PADDING) * 2)
+
+    def _ensure_caret_visible(self):
+        self._clamp_cursors()
+        size = self._font_size()
+        inner = self._inner_width()
+        before, _ = draw.text_dimensions(self.text[: self.caret], size)
+        total, _ = draw.text_dimensions(self.text, size)
+
+        if before < self._scroll:
+            self._scroll = float(before)
+        elif before > self._scroll + inner:
+            self._scroll = float(before - inner)
+
+        max_scroll = max(0.0, float(total - inner))
+        self._scroll = max(0.0, min(max_scroll, self._scroll))
+
     def draw_popup(self):
+        self._clamp_cursors()
+        self._ensure_caret_visible()
+
         radius = self.radius()
         draw.rounded_rect(
             self.x, self.y, self.width, self.height, radius, theme.BG_CANVAS
@@ -2230,20 +2379,32 @@ class TextField(Widget):
 
         pad = self.px(self.PADDING)
         size = self._font_size()
-        inner = max(1, self.width - pad * 2)
+        inner = self._inner_width()
 
         before, _ = draw.text_dimensions(self.text[: self.caret], size)
         _, text_height = draw.text_dimensions("Xy", size)
-
-        # Keep the caret in view by scrolling the text left when it runs past
-        # the right edge.
-        offset = max(0, before - inner)
         text_y = self.y + (self.height - text_height) // 2
 
         with draw.clip(self.x + pad, self.y, inner, self.height):
-            draw.text(self.x + pad - offset, text_y, self.text, size, theme.WIDGET_TEXT)
+            if self.has_selection():
+                start, end = self.selection_range()
+                sel_x0, _ = draw.text_dimensions(self.text[:start], size)
+                sel_x1, _ = draw.text_dimensions(self.text[:end], size)
+                draw.rect(
+                    self.x + pad + sel_x0 - self._scroll,
+                    text_y - self.px(2),
+                    max(1, sel_x1 - sel_x0),
+                    text_height + self.px(4),
+                    theme.ACCENT[:3] + (0.45,),
+                )
+            draw.text(
+                self.x + pad - self._scroll, text_y, self.text, size, theme.WIDGET_TEXT
+            )
 
-        caret_x = self.x + pad + before - offset
+        caret_x = max(
+            self.x + pad,
+            min(self.x + pad + inner, self.x + pad + before - self._scroll),
+        )
         draw.rect(
             caret_x, text_y - self.px(1), max(1, self.px(1)),
             text_height + self.px(2), theme.WIDGET_TEXT,
@@ -2252,10 +2413,10 @@ class TextField(Widget):
     # --- events ------------------------------------------------------------
 
     def _caret_at(self, mouse_x):
-        """Nearest caret position to `mouse_x`, measured character by character."""
+        """Nearest caret position to `mouse_x`, accounting for horizontal scroll."""
         size = self._font_size()
         pad = self.px(self.PADDING)
-        target = mouse_x - (self.x + pad)
+        target = mouse_x - (self.x + pad) + self._scroll
 
         best, best_distance = 0, None
         for index in range(len(self.text) + 1):
@@ -2266,14 +2427,56 @@ class TextField(Widget):
         return best
 
     def handle_popup(self, event):
+        self._clamp_cursors()
+
         if event.is_left_press:
             if self.contains(event.mouse_x, event.mouse_y):
-                self.caret = self._caret_at(event.mouse_x)
+                now = time.monotonic()
+                tol = self.px(self.DOUBLE_CLICK_MOVE)
+                last_x, last_y = self._last_click_pos
+                if (
+                    not event.shift
+                    and now - self._last_click_time <= self.DOUBLE_CLICK
+                    and abs(event.mouse_x - last_x) <= tol
+                    and abs(event.mouse_y - last_y) <= tol
+                ):
+                    self._click_count += 1
+                else:
+                    self._click_count = 1
+                self._last_click_time = now
+                self._last_click_pos = (event.mouse_x, event.mouse_y)
+
+                pos = self._caret_at(event.mouse_x)
+                if self._click_count == 2:
+                    start, end = self._word_bounds_at(pos)
+                    self.anchor, self.caret = start, end
+                    self._dragging = False
+                elif self._click_count >= 3:
+                    self.select_all()
+                    self._dragging = False
+                else:
+                    self.caret = pos
+                    if not event.shift:
+                        self.anchor = self.caret
+                    self._dragging = True
+                self._ensure_caret_visible()
                 self.request_redraw()
             else:
+                self._dragging = False
                 # Clicking away keeps the edit. Losing a rename because the
                 # pointer wandered would be the more annoying failure.
                 self._commit()
+            return True
+
+        if event.is_move:
+            if self._dragging:
+                self.caret = self._caret_at(event.mouse_x)
+                self._ensure_caret_visible()
+                self.request_redraw()
+            return True
+
+        if event.is_left_release:
+            self._dragging = False
             return True
 
         if not event.is_press:
@@ -2285,18 +2488,64 @@ class TextField(Widget):
             self._commit()
         elif key == 'ESC':
             self._cancel()
+        elif event.ctrl:
+            if key == 'A':
+                self.select_all()
+            elif key == 'C':
+                if self.has_selection():
+                    self._write_clipboard(self.selected_text())
+            elif key == 'X':
+                if self.has_selection():
+                    self._write_clipboard(self.selected_text())
+                    self._delete_selection()
+            elif key == 'V':
+                raw = self._read_clipboard()
+                raw = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+                cleaned = "".join(ch for ch in raw if ch.isprintable())
+                if cleaned:
+                    self._replace_selection(cleaned)
+            elif key == 'LEFT_ARROW':
+                self.caret = self._word_left(self.caret)
+                if not event.shift:
+                    self._clear_selection()
+            elif key == 'RIGHT_ARROW':
+                self.caret = self._word_right(self.caret)
+                if not event.shift:
+                    self._clear_selection()
+            elif key == 'BACK_SPACE':
+                if not self._delete_selection() and self.caret > 0:
+                    start = self._word_left(self.caret)
+                    self.text = self.text[:start] + self.text[self.caret :]
+                    self.caret = self.anchor = start
+            elif key == 'DEL':
+                if not self._delete_selection() and self.caret < len(self.text):
+                    end = self._word_right(self.caret)
+                    self.text = self.text[: self.caret] + self.text[end:]
+                    self.anchor = self.caret
         elif key == 'BACK_SPACE':
-            if self.caret > 0:
+            if not self._delete_selection() and self.caret > 0:
                 self.text = self.text[: self.caret - 1] + self.text[self.caret :]
                 self.caret -= 1
+                self.anchor = self.caret
         elif key == 'DEL':
-            self.text = self.text[: self.caret] + self.text[self.caret + 1 :]
+            if not self._delete_selection() and self.caret < len(self.text):
+                self.text = self.text[: self.caret] + self.text[self.caret + 1 :]
+                self.anchor = self.caret
         elif key in self._MOTION:
-            self.caret = self._MOTION[key](self.caret, len(self.text))
-        elif event.unicode and event.unicode.isprintable():
-            self.text = self.text[: self.caret] + event.unicode + self.text[self.caret :]
-            self.caret += len(event.unicode)
+            if event.shift:
+                self.caret = self._MOTION[key](self.caret, len(self.text))
+            else:
+                if self.has_selection() and key == 'LEFT_ARROW':
+                    self.caret = self.selection_range()[0]
+                elif self.has_selection() and key == 'RIGHT_ARROW':
+                    self.caret = self.selection_range()[1]
+                else:
+                    self.caret = self._MOTION[key](self.caret, len(self.text))
+                self._clear_selection()
+        elif event.unicode and event.unicode.isprintable() and not event.alt:
+            self._replace_selection(event.unicode)
 
+        self._ensure_caret_visible()
         self.request_redraw()
         return True
 

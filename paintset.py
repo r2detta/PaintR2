@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The paint set: which models this session is painting, and their high-polys.
 
-A model is in the set because it says so itself: "Set Models" writes a
+A model is in the set because it says so itself (D185): "Set Models" writes a
 custom property on the object,
 
     paintr2_paint = True
@@ -40,7 +40,7 @@ deliberately strict:
 Sub-collections inside either one are searched, so grouping inside
 `Paint_high` is allowed.
 
-This replaced the old `Bake_low` / `Bake2_low` / ... indexed pairs.
+This replaced the old `Bake_low` / `Bake2_low` / ... indexed pairs (D142).
 The index existed so several unrelated bake sets could sit in one file; the
 paint set is the session, and a session has one. What the index bought was a
 second collection convention to learn beside this one.
@@ -61,6 +61,7 @@ HIGH = "Paint_high"
 # purpose, not a registered one: it shows under Object > Custom Properties,
 # and can be added or cleared there by hand.
 MARKER = "paintr2_paint"
+PROXY_MARKER = "_paintr2_proxy"
 
 # Suffixes a low-poly is allowed to carry and still be looked up by its base
 # name. Longest first, so `_lowpoly` is not read as `_low` with `poly` left
@@ -159,7 +160,7 @@ def unmark(objects):
 def migrate():
     """Mark what an older file kept in `Paint`. Once per scene.
 
-    Before the marker existed the collection was the set, so a file from then has models in
+    Before D185 the collection was the set, so a file from then has models in
     `Paint` and no marker on any of them. Run on file load and before "Set
     Models"; the flag on the scene is what keeps a later, deliberate removal
     of the marker from being undone. Returns the objects it marked.
@@ -288,10 +289,46 @@ def paint_objects(scene=None):
     for obj in scene.objects:
         if obj.type != 'MESH' or not is_marked(obj):
             continue
+        if obj.get(PROXY_MARKER):
+            continue
         if any(parent.name in high for parent in obj.users_collection):
             continue
         seen[obj.name] = obj
     return [seen[name] for name in sorted(seen)]
+
+
+def paint_materials(scene=None):
+    """Unique materials referenced by models in the paint set, sorted by name."""
+    seen = {}
+    for obj in paint_objects(scene):
+        for slot in obj.material_slots:
+            material = slot.material
+            if material is not None and material.name not in seen:
+                seen[material.name] = material
+    return [seen[name] for name in sorted(seen)]
+
+
+def object_uses_material(obj, material):
+    """True when `obj` is a mesh with `material` in at least one slot."""
+    if obj is None or obj.type != 'MESH' or material is None:
+        return False
+    return any(slot.material == material for slot in obj.material_slots)
+
+
+def is_paint_enabled(obj):
+    """True when `obj` is ticked for painting (defaults to True)."""
+    props = getattr(obj, "paintr2", None)
+    return bool(getattr(props, "paint_enabled", True))
+
+
+def paintable_objects(material, scene=None):
+    """Models in the paint set that are ticked and use `material`."""
+    if material is None:
+        return []
+    return [
+        obj for obj in paint_objects(scene)
+        if is_paint_enabled(obj) and object_uses_material(obj, material)
+    ]
 
 
 def high_objects():
@@ -312,7 +349,12 @@ def _under(obj, collection):
 
 def in_set(obj):
     """True when `obj` is one of the models being painted."""
-    return obj is not None and is_marked(obj) and not is_high(obj)
+    return (
+        obj is not None
+        and not obj.get(PROXY_MARKER)
+        and is_marked(obj)
+        and not is_high(obj)
+    )
 
 
 def is_high(obj):

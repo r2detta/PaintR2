@@ -41,7 +41,7 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
             self.report({'ERROR'}, "Select at least one mesh object")
             return {'CANCELLED'}
 
-        # Only the models carrying a material ticked for export.
+        # Only the models carrying a material ticked for export (12_PLAN).
         targets = [obj for obj in targets if export_materials(obj)]
         if not targets:
             self.report({'ERROR'}, "No material selected for export")
@@ -55,7 +55,7 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
         from .. import isolation
 
         # Three things wrap the loop, and each answers a different half of
-        # what made this look broken.
+        # what made this look broken (D158).
         #
         # `_progress` is the only chance to say anything at all: the bake
         # blocks the main thread from the first channel to the last, so a
@@ -165,11 +165,16 @@ class PAINTR2_OT_bake_texture(bpy.types.Operator):
             return 0, baked, len(channels)
 
         saved = 0
+        prefix, suffix = props.export_affix()
         for _channel, result in results.items():
             for _material, image in result.images:
                 try:
                     bake.save_image(
-                        image, props.export_directory, props.export_format
+                        image,
+                        props.export_directory,
+                        props.export_format,
+                        prefix=prefix,
+                        suffix=suffix,
                     )
                 except (OSError, RuntimeError) as error:
                     return f"could not save {image.name}: {error}"
@@ -221,7 +226,7 @@ class PAINTR2_OT_export_browse(bpy.types.Operator):
 def export_materials(obj):
     """The PaintR2 materials of `obj` ticked for export, in slot order.
 
-    The export dialog's material chips. A model whose materials
+    The export dialog's material chips (12_PLAN S1). A model whose materials
     are all unticked is not baked at all.
     """
     return [m for m in bake.paint_materials(obj) if m.paintr2.export_enabled]
@@ -231,7 +236,7 @@ def _texture_groups(models):
     """The models split into groups that share no material with each other.
 
     Models that share a material share its texture, so they are baked in one
-    go and their islands land in one image. Sharing is followed through
+    go and their islands land in one image (D162). Sharing is followed through
     chains: A and B share Body, B and C share Trim -- all three are one group,
     because B's bake writes both textures.
     """

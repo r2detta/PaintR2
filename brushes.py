@@ -9,7 +9,7 @@ identifies the active one is a weak reference:
         .asset_library_identifier  ''
         .relative_asset_identifier 'brushes/essentials_brushes-mesh_texture.blend/Brush/Paint Hard'
 
-Blender's own picker is the asset shelf, which PaintR2 does not show, so
+Blender's own picker is the asset shelf, which PaintR2 does not show (D64), so
 the list is read straight out of the essentials library and activation goes
 through `brush.asset_activate` -- the same operator the shelf runs.
 
@@ -29,7 +29,7 @@ _ESSENTIALS_BLEND = "brushes/essentials_brushes-mesh_texture.blend"
 ESSENTIALS = 'ESSENTIALS'
 
 # The other library a brush can come from: this file. A brush lands there when
-# it has to hold a texture -- see `localize`.
+# it has to hold a texture -- see `localize` and D149.
 LOCAL = 'LOCAL'
 
 # The order Blender's shelf reads in: what you paint with, then what you erase
@@ -71,7 +71,7 @@ def available():
 
     The essentials library first, in Blender's own order, then whatever this
     file holds of its own -- a brush becomes the file's own when a texture is
-    put on it, and it has to be pickable again afterwards.
+    put on it (D149), and it has to be pickable again afterwards.
 
     The essentials half is cached; the local half cannot be, because it grows
     while Blender runs. Empty when neither can be read -- a custom Blender
@@ -158,7 +158,8 @@ def can_activate(context=None):
     to reach the tool system to set the active tool, and outside paint mode
     there is nothing there to reach.
 
-    So mode is checked before the operator runs, every time.
+    So mode is checked before the operator runs, every time. See
+    docs/05_BLENDER_52_NOTES.md.
     """
     context = context or bpy.context
     return getattr(context, "mode", None) == PAINT_MODE
@@ -195,7 +196,7 @@ def localize(context=None):
     Blender's essentials brushes are linked, and a linked datablock may not
     point at a local one -- so a texture cannot be put on one. The write does
     not fail, it does nothing, and Blender's own Texture panel passes that on
-    unchanged. This is the way out of it: the brush is copied into the
+    unchanged. This is the way out of it (D149): the brush is copied into the
     file, marked as an asset and activated from the local library. It keeps
     every setting it had, it shows up in the picker beside the essentials
     brushes, and it can hold a texture.

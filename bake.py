@@ -11,7 +11,7 @@ is no longer what you see; roughness has to be seen under light). So the
 Emission detour is now set up and torn down around each bake, by
 `_channel_emission`, and the material is restored by recompiling it.
 
-Measured facts on Blender 5.2:
+Measured facts on Blender 5.2 (see docs/05_BLENDER_52_NOTES.md):
 
 * **Baking requires Cycles.** Under EEVEE `object.bake` fails outright with
   "Current render engine does not support baking", so the engine is switched
@@ -29,7 +29,7 @@ Measured facts on Blender 5.2:
 * A byte image with an sRGB colorspace stores *encoded* values: a linear 0.5
   reads back as ~0.737 through `image.pixels`. That is correct, not a bug --
   the PNG on disk ends up properly sRGB encoded.
-* **A UDIM target takes the whole set in one bake**: Cycles writes each
+* **A UDIM target takes the whole set in one bake** (D181): Cycles writes each
   tile at its own size, and leaves a tile no UV reaches untouched. What comes
   after -- filling, flipping green -- is per tile, and the file is one per tile,
   `Body_base_color.1001.png` and on.
@@ -77,7 +77,7 @@ class BakeResult:
 class _SoloSuspended:
     """Turn solo off for the length of a bake, and put it back after.
 
-    Solo is a way of looking at the stack, never a property of it. It
+    Solo is a way of looking at the stack, never a property of it (D108). It
     lives inside the compiled group, though, which is exactly what a bake
     reads -- so without this, baking while looking at one layer would export
     that one layer and nothing would say why.
@@ -117,8 +117,8 @@ class _EmissionDetour:
         self.material = material
         self.channel = channel
         # For a file rather than for reading back: Height goes out as
-        # (h + 1) / 2, so a PNG -- which has no negative half -- holds a dent.
-        # Measured exact through a 16-bit PNG.
+        # (h + 1) / 2, so a PNG -- which has no negative half -- holds a dent
+        # (09_PLAN §4.1). Measured exact through a 16-bit PNG.
         self.encode = encode
         self.nodes = []
 
@@ -172,7 +172,7 @@ class _EmissionDetour:
 class _NormalDetour(_EmissionDetour):
     """The surface's own normal, for an exported normal map.
 
-    An exported normal carries the height in it, and Cycles'
+    An exported normal carries the height in it (09_PLAN S9), and Cycles'
     tangent normal bake already reads Normal Map + Bump the way the viewport
     does (measured) -- so the export bakes the *surface* rather than the
     stack's Normal output. Built here rather than borrowed from the material,
@@ -422,7 +422,7 @@ def bake_channels(obj, channels, size, margin=16, float_buffer=False,
 # object costs a full-size pixel array and a scene sync. Measured, 20 cubes on
 # one material, 3 channels at 2K: 32 s one call per model, 28 s one call for
 # all of them. What is fast is *one object* -- so models that share a material
-# are joined into a throwaway mesh and baked once.
+# are joined into a throwaway mesh and baked once (D163).
 #
 # That is only right when the channel does not care which object a point
 # belongs to. A paint layer reads UVs, and joined UVs are the same UVs; a
@@ -838,7 +838,7 @@ class _JoinedProxy:
 def _bake_joined(context, objects, materials, channel):
     """The fast path: one object, one bake, the user's own margin -- and with
     every island in one object, Blender's margin sees all of them and cannot
-    spill over any. False when the models cannot be joined."""
+    spill over any (D163). False when the models cannot be joined."""
     needs = set()
     for material in materials:
         wanted = _join_needs(material, channel)
@@ -895,9 +895,9 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
     """Bake one channel of every PaintR2 material on `obj` into its own image.
 
     `obj` may also be a list of models. **Models that share a material share
-    its image**: they are baked together in one call at margin 0, so
+    its image** (D162): they are baked together in one call at margin 0, so
     every model's islands land in it and nothing spills over a neighbour's,
-    and the image is filled once afterwards. Baking them one call
+    and the image is filled once afterwards (D163). Baking them one call
     each, as the export used to, blanked the shared image every time -- the
     texture that came out held only the last model's UVs.
 
@@ -912,11 +912,11 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
 
     `encode` is the export's question rather than a reader's: Height comes
     out as (h + 1) / 2, and Normal as the surface's normal with the height in
-    it, green flipped for `normal_format` DIRECTX. Without it a
+    it, green flipped for `normal_format` DIRECTX (09_PLAN S9). Without it a
     channel is baked as the stack computes it -- what the tests read back.
 
     `materials` narrows the bake to those texture sets (the export's material
-    chips). The models' other slots are not baked: they get a
+    chips, 12_PLAN). The models' other slots are not baked: they get a
     throwaway target, because Cycles refuses a bake with a material that has
     no active image, and their faces land in it and are dropped.
     """
@@ -1073,8 +1073,8 @@ def bake_object(obj, size, margin=16, float_buffer=False, channel='BASE_COLOR',
 def bake_mask(obj, material, layer, margin=4):
     """Freeze a layer's procedural mask into its painted mask image.
 
-    A pattern that can be re-edited forever is the point of a procedural --
-    until the moment you want to paint on it. Then it has to become
+    A pattern that can be re-edited forever is the point of a procedural
+    (D78) -- until the moment you want to paint on it. Then it has to become
     pixels, and this is where that happens: the pattern is baked through
     Cycles the same way a channel is, straight into the layer's mask image.
 
@@ -1098,11 +1098,12 @@ def bake_mask(obj, material, layer, margin=4):
         result.error = RuntimeError("this material has no output to bake from")
         return result
 
+    from . import clipboard
     from . import prepare
 
     prepare.extend_tiles(material)
     image = layer.mask_image
-    if image is None:
+    if image is None or clipboard.is_image_shared(image):
 
         image, _ = prepare.image_for(
             material,
@@ -1465,18 +1466,24 @@ def file_name(name):
     return cleaned or "_"
 
 
-def save_image(image, directory, file_format='PNG'):
+def export_stem(name, prefix="", suffix=""):
+    """File stem with optional prefix and suffix, sanitized for every OS."""
+    return file_name(f"{prefix or ''}{name}{suffix or ''}")
+
+
+def save_image(image, directory, file_format='PNG', prefix="", suffix=""):
     """Write `image` into `directory`, returning the absolute path.
 
-    A UDIM image is one file per tile; the path returned carries Blender's
-    `<UDIM>` token where the tile number goes.
+    A UDIM image is one file per tile; any suffix goes before Blender's
+    `.<UDIM>` tile token so the tile number always remains at the end.
     """
     directory = bpy.path.abspath(directory)
     os.makedirs(directory, exist_ok=True)
 
     extension = FILE_FORMATS.get(file_format, ".png")
+    stem = export_stem(image.name, prefix=prefix, suffix=suffix)
     tile = ".<UDIM>" if udim.is_tiled(image) else ""
-    path = os.path.join(directory, file_name(image.name) + tile + extension)
+    path = os.path.join(directory, stem + tile + extension)
 
     image.filepath_raw = path
     image.file_format = file_format

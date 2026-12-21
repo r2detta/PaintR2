@@ -8,7 +8,7 @@ and all four of those lived in a collapsed sub-panel the button did not
 mention. Pressing it froze the window for ten seconds and produced no visible
 change anywhere -- the textures were written, the report went to a status bar
 PaintR2 has stripped, and the only honest reading from the user's seat was
-that the export was broken.
+that the export was broken (D158).
 
 So this is the shape that was missing. It is a root overlay, like a popover,
 which is what lets the dropdowns and text fields *inside* it stack on top of

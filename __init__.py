@@ -37,13 +37,15 @@ Architecture
     ui/             the native 3D Viewport sidebar panel
     gui/            the self-drawn GPU interface toolkit
 
-Blender 5.2 constraints that shape this code:
+Blender 5.2 notes that shape this code (see docs/05_BLENDER_52_NOTES.md):
     * A new editor (Space) type cannot be registered from Python, so the window
       borrows an existing editor and covers it with a draw handler.
     * bgl is gone; GPU state goes through gpu.state.*_set().
     * GLSL-string shaders are gone; only builtin shaders are used.
     * The 'TRI_FAN' batch type was removed, so shapes emit explicit triangles.
     * bpy.props data is never accessed dict-style (scene["paintr2"]).
+
+Documentation and progress tracking live in docs/. Start with docs/README.md.
 """
 
 import bpy
@@ -56,6 +58,7 @@ from . import meshmaps
 from . import ops
 from . import ui
 from . import window
+from . import maskpack
 from .gui import draw as gui_draw
 
 
@@ -84,6 +87,7 @@ def unregister():
     window.close()
 
     handlers.unregister()
+    maskpack.clear()
     window.release_icon_textures()
     window.release_previews()
     gui_draw.reset_gpu_cache()

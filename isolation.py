@@ -5,7 +5,7 @@ Two separate jobs, both about looking rather than about the document:
 
 **Isolation.** While the window is open only the models in `Paint` are
 visible; everything else in the scene is hidden and put back on close. What
-was hidden is recorded on the scene rather than in memory, because
+was hidden is recorded on the scene rather than in memory (D144), because
 memory does not survive a crash and an unrecoverable scene full of invisible
 objects is a worse failure than any it prevents. Only objects *we* hid are
 recorded, so a model the user had already hidden stays hidden afterwards.
@@ -13,7 +13,7 @@ recorded, so a model the user had already hidden stays hidden afterwards.
 **Fade.** The model being worked on is drawn as it is; the rest of the set
 is **darkened** so it still reads as context without competing. Darkened and
 not made see-through: transparency was tried and it went wrong three ways at
-once, all of them consequences of a transparent surface having to be
+once (D147b), all of them consequences of a transparent surface having to be
 sorted against itself. One shader stage, built by `nodegen` and driven by
 `object.color`'s alpha -- an Object Info node reads it per object, so two
 models sharing a material would still darken independently.
@@ -62,6 +62,10 @@ def isolate(context=None):
     hidden = 0
 
     for obj in view_layer.objects:
+        # Never hide PaintR2's own live paint/reference proxies.
+        if obj.get(paintset.PROXY_MARKER):
+            continue
+
         # An object in a collection excluded from the view layer has no
         # visibility to set, and asking raises. There is nothing to hide
         # there either -- it is already not being drawn.
@@ -137,6 +141,13 @@ def suspended(context=None):
     props = _scene_props(context)
     view_layer = getattr(context, "view_layer", None)
 
+    from . import paint, proxy, session
+
+    scene = getattr(context, "scene", None)
+    had_proxy = proxy.is_active(scene)
+    if had_proxy:
+        proxy.teardown(context)
+
     names = [entry.name for entry in props.hidden_objects] if props else []
     was_isolated = bool(names)
 
@@ -157,24 +168,23 @@ def suspended(context=None):
                     continue
                 with contextlib.suppress(RuntimeError):
                     obj.hide_set(True, view_layer=view_layer)
+        if had_proxy and session.state.is_open:
+            proxy.sync(context, force=True)
+            paint.auto_sync_mode(context)
 
 
 # --- solo ---------------------------------------------------------------------
 
 
 def sync_solo(context=None):
-    """Hide every model in the set but the active one, or show them again.
+    """Hide non-paintable models when Show Selected Only is on (D189).
 
-    The hidden models go into the same record as the isolation, so `restore`,
-    `suspended` and a crash recovery treat them exactly like everything else
-    the session hid. Showing only undoes what is recorded: a model the user
-    hid themselves is not ours to show.
-
-    Only while the window is open and the active object is in the set --
-    with nothing in the set selected there is nothing to show "only", and
-    hiding all of it would leave an empty view with no hint why.
+    Only ticked models using the active material stay visible; the reference
+    proxy (non-active material faces of hidden source models) is hidden too.
+    Objects currently hidden by the paint proxy are skipped so teardown owns
+    their visibility.
     """
-    from . import session
+    from . import paint, proxy, session
 
     context = context or bpy.context
     props = _scene_props(context)
@@ -182,14 +192,27 @@ def sync_solo(context=None):
     if props is None or view_layer is None:
         return
 
-    active = getattr(context, "active_object", None)
-    objects = paintset.paint_objects()
-    solo = (props.display.solo_active and session.state.is_open
-            and any(obj == active for obj in objects))
+    scene = getattr(context, "scene", None)
+    active_mat = paint.active_material(context)
+    objects = paintset.paint_objects(scene)
+    paintable = set(paintset.paintable_objects(active_mat, scene))
+    solo = bool(
+        props.display.solo_active
+        and session.state.is_open
+        and (active_mat is not None or paintable)
+    )
 
+    ref_obj = proxy.ref_object(scene)
+    if ref_obj is not None:
+        with contextlib.suppress(RuntimeError, ReferenceError):
+            ref_obj.hide_set(solo, view_layer=view_layer)
+
+    proxy_hidden = {entry.name for entry in props.proxy_hidden_objects}
     recorded = [entry.name for entry in props.hidden_objects]
     for obj in objects:
-        hide = solo and obj != active
+        if obj.name in proxy_hidden:
+            continue
+        hide = solo and obj not in paintable
         try:
             hidden = obj.hide_get(view_layer=view_layer)
         except RuntimeError:
@@ -228,41 +251,40 @@ def _materials_of(obj):
 
 
 def faded_materials(context=None):
-    """The materials that should be drawn faded: every one the active model
-    is *not* using.
+    """Materials that should carry the fade stage (D189).
 
-    A material shared between the active model and another one does not
-    qualify. There is one node tree behind both, so it cannot be opaque for
-    one and see-through for the other -- and of the two possible mistakes,
-    leaving the model being painted looking exactly right is the better one.
+    Every material on a non-paintable model (including the active material if
+    an unchecked model still uses it -- Object Info Alpha keeps the paint proxy
+    at 1.0 and dims the unchecked model) plus every non-active material on
+    paintable models (drawn on the reference proxy).
     """
-    context = context or bpy.context
-    active = getattr(context, "active_object", None)
+    from . import paint
 
-    protected = set(_materials_of(active)) if active is not None else set()
+    context = context or bpy.context
+    scene = getattr(context, "scene", None)
+    active_mat = paint.active_material(context)
+    paintable = set(paintset.paintable_objects(active_mat, scene))
 
     wanted = set()
-    for obj in paintset.paint_objects():
-        if obj is active:
-            continue
-        wanted.update(_materials_of(obj))
-    return wanted - protected
+    for obj in paintset.paint_objects(scene):
+        mats = _materials_of(obj)
+        if obj not in paintable:
+            wanted.update(mats)
+        else:
+            for name in mats:
+                if active_mat is None or name != active_mat.name:
+                    wanted.add(name)
+    return wanted
 
 
 def sync_fade(context=None):
-    """Point the fade at the active model, alphas and shaders together.
-
-    Two halves, and both have to move at once. The alpha is what says how
-    faded a model is; the shader stage is what reads it. A material that is
-    not one of the faded ones is compiled with no transparency in it at all
-    -- see `nodegen._fade_is_on` for why that matters rather than setting a
-    factor to one.
+    """Point the fade at paintable models/material, alphas and shaders together.
 
     Cheap when nothing changed: the recompile only runs for materials whose
     faded-or-not answer actually flipped, which is what makes this safe to
     call from the draw callback on every redraw.
     """
-    from . import nodegen
+    from . import nodegen, paint, proxy
 
     context = context or bpy.context
     props = _scene_props(context)
@@ -273,7 +295,8 @@ def sync_fade(context=None):
     # may have moved, so it rides along rather than being wired in twice.
     sync_solo(context)
 
-    objects = paintset.paint_objects()
+    scene = getattr(context, "scene", None)
+    objects = paintset.paint_objects(scene)
     if not objects:
         nodegen.set_faded_materials(())
         return
@@ -294,13 +317,22 @@ def sync_fade(context=None):
         if nodegen.carries_fade(material) != (name in wanted):
             nodegen.request_compile(material)
 
-    active = getattr(context, "active_object", None)
+    active_mat = paint.active_material(context)
+    paintable = set(paintset.paintable_objects(active_mat, scene))
     amount = props.display.fade_amount
+
+    paint_obj = proxy.paint_object(scene)
+    if paint_obj is not None and paint_obj.color[3] != 1.0:
+        paint_obj.color[3] = 1.0
+
+    ref_obj = proxy.ref_object(scene)
+    if ref_obj is not None and ref_obj.color[3] != amount:
+        ref_obj.color[3] = amount
 
     for obj in objects:
         if obj.name not in _original_alpha:
             _original_alpha[obj.name] = obj.color[3]
-        wanted_alpha = 1.0 if obj is active else amount
+        wanted_alpha = 1.0 if obj in paintable else amount
         if obj.color[3] != wanted_alpha:
             obj.color[3] = wanted_alpha
 

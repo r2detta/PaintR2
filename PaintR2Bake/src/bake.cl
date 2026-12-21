@@ -330,8 +330,9 @@ void kernel project(
     if (!has_high) {
         // Self-bake: the low-poly *is* the surface. Copying rather than
         // branching everywhere downstream keeps one code path for both.
+        // `w = 1.0` records that vertex normals were not sign-flipped.
         out_position[texel] = (float4)(low_point, 1.0f);
-        out_normal[texel] = (float4)(low_normal, 0.0f);
+        out_normal[texel] = (float4)(low_normal, 1.0f);
         return;
     }
 
@@ -347,7 +348,7 @@ void kernel project(
         // mid-grey for height -- and a guess here would be the same wrong
         // answer for all of them.
         out_position[texel] = (float4)(low_point, 0.0f);
-        out_normal[texel] = (float4)(low_normal, 0.0f);
+        out_normal[texel] = (float4)(low_normal, 1.0f);
         return;
     }
 
@@ -360,8 +361,10 @@ void kernel project(
     out_position[texel] = (float4)(origin + direction * hit.x, 1.0f);
     // Two-sided geometry means the hit can be the back of a face. The shading
     // normal has to face the ray that found it, or the AO traced from here
-    // starts underground.
-    out_normal[texel] = (float4)(dot(n, direction) > 0.0f ? -n : n, 0.0f);
+    // starts underground. The flip sign stays in `w` so 3D curvature probes
+    // orient neighbouring vertex normals consistently with this texel.
+    const float flip_sign = dot(n, direction) > 0.0f ? -1.0f : 1.0f;
+    out_normal[texel] = (float4)(n * flip_sign, flip_sign);
 }
 
 // --- surface maps -------------------------------------------------------------
@@ -438,34 +441,96 @@ void kernel surface(
 
 // --- curvature ----------------------------------------------------------------
 //
-// Curvature per *texel*, from how the surface normal turns across the map --
-// not per vertex from mesh topology, which is what PaintR2's Cycles path does
-// and what limits it. A vertex-based curvature can only be as detailed as the
-// mesh is dense: a four-poly box has four edges to say anything with, and no
-// amount of smoothing invents a fifth. This reads the projected high-poly
-// normal, so its detail is bounded by the map's resolution instead.
+// World-space 3D curvature over a tangent disc of radius `radius` on the traced
+// BVH, followed by optional seam-aware smoothing passes (`curvature_filter`).
 //
-// The measure is the divergence of the normal field along the surface: how far
-// the normal leans between one texel and the next, per metre travelled. That
-// is curvature in the textbook sense, positive where the surface bulges and
-// negative where it folds in.
+// Why 3D sampling instead of a 1-texel UV derivative:
 //
-// Two things it has to refuse rather than smear:
+//   * Inside any triangle, barycentric normal interpolation is linear, so its
+//     spatial derivative is constant across the triangle and jumps across
+//     edges. A +-1 texel derivative turns every high-poly triangle into a
+//     visible faceted blotch on smooth sculpts.
+//   * Sampling across a real world-space disc of radius `radius` spans many
+//     triangles, makes `Sampling Radius` actually control macro vs micro
+//     detail, stays consistent across texture resolutions, and crosses UV
+//     seams seamlessly in 3D.
 //
-//   * a neighbour outside the island -- there is no surface between them
-//   * a neighbour across a UV seam, which is adjacent in the map and metres
-//     away on the model. Caught by comparing the step in world space against
-//     the step the texel grid should take; a seam is orders of magnitude out.
+// Each sample shoots a short bidirectional probe from the tangent plane point
+// `q = p + offset`, slightly tilted inward so sharp 90-degree edges and inner
+// corners are caught too. On a sphere of radius `r`, `((n_k - n) . dp) / |dp|^2`
+// equals `1/r` identically regardless of probe angle.
+
+inline bool probe_surface(
+    const global struct BVHNode* nodes, const global uint* order,
+    const global uint* tris, const global float4* verts,
+    const global float4* normals,
+    const float3 p, const float3 n, const float3 u_dir,
+    const float r, const float eps, const float flip_sign,
+    float3* out_p, float3* out_n)
+{
+    const float3 q = p + u_dir * r;
+    const float reach = fmax(r * 1.5f, eps * 4.0f);
+    const float lift = fmax(eps, r * 0.01f);
+
+    // Slightly inward-tilted probes from the tangent plane: downward catches
+    // flat and convex surfaces (including 90-degree edges), upward catches
+    // concave folds and cavities without starting high above an overhang.
+    const float3 d_down = no_negative_zero(normalize(-n - u_dir * 0.35f));
+    const float3 rd_down = safe_recip(d_down);
+    const float3 o_down = q + n * lift;
+    const float4 h_down = nearest(nodes, order, tris, verts, o_down, d_down,
+                                  rd_down, reach);
+
+    const float3 d_up = no_negative_zero(normalize(n - u_dir * 0.35f));
+    const float3 rd_up = safe_recip(d_up);
+    const float3 o_up = q - n * lift;
+    const float up_reach = fmin(reach, h_down.x);
+    const float4 h_up = nearest(nodes, order, tris, verts, o_up, d_up,
+                                rd_up, up_reach);
+
+    float4 best = h_down;
+    float3 best_o = o_down;
+    float3 best_d = d_down;
+    if (as_uint(h_up.w) != 0xFFFFFFFFu &&
+        (as_uint(h_down.w) == 0xFFFFFFFFu || h_up.x < h_down.x)) {
+        best = h_up;
+        best_o = o_up;
+        best_d = d_up;
+    }
+
+    if (as_uint(best.w) == 0xFFFFFFFFu) return false;
+
+    const float3 hp = best_o + best_d * best.x;
+    const uint tri = as_uint(best.w) * 3;
+    const float bu = best.y, bv = best.z, bw = 1.0f - bu - bv;
+    const float3 hn = normalize(normals[tris[tri + 0]].xyz * bw +
+                                normals[tris[tri + 1]].xyz * bu +
+                                normals[tris[tri + 2]].xyz * bv) * flip_sign;
+
+    // Reject hits on the opposite side of a thin shell (eyelid, ear, fin)
+    // while keeping genuine 90-degree edges and folds.
+    if (dot(hn, n) < -0.25f) return false;
+
+    *out_p = hp;
+    *out_n = hn;
+    return true;
+}
 
 void kernel curvature(
+    const global struct BVHNode* nodes,
+    const global uint* order,
+    const global uint* tris,
+    const global float4* verts,
+    const global float4* normals,
     const global float4* gbuffer_position,
     const global float4* projected_position,
     const global float4* projected_normal,
     global float4* out_curvature,
     const uint texel_offset,
     const uint texel_count,
-    const uint size,
-    const float scale,
+    const uint samples,
+    const float radius,
+    const float epsilon,
     const float low,               // curvature that maps to black
     const float high)              // and to white
 {
@@ -473,58 +538,170 @@ void kernel curvature(
     if (texel >= texel_count) return;
     if (gbuffer_position[texel].w < 0.5f) return;
 
-    const uint x = texel % size, y = texel / size;
-    if (x == 0 || y == 0 || x + 1 >= size || y + 1 >= size) {
+    const float4 proj = projected_position[texel];
+    if (proj.w < 0.5f || radius <= 0.0f) {
         out_curvature[texel] = (float4)(0.5f, 0.5f, 0.5f, 1.0f);
         return;
     }
 
-    const uint left = texel - 1, right = texel + 1;
-    const uint down = texel - size, up = texel + size;
-    if (gbuffer_position[left].w < 0.5f || gbuffer_position[right].w < 0.5f ||
-        gbuffer_position[down].w < 0.5f || gbuffer_position[up].w < 0.5f) {
-        out_curvature[texel] = (float4)(0.5f, 0.5f, 0.5f, 1.0f);
-        return;
+    const float3 p = proj.xyz;
+    const float4 npack = projected_normal[texel];
+    const float3 n = npack.xyz;
+    const float flip_sign = npack.w < 0.0f ? -1.0f : 1.0f;
+
+    float3 t, b;
+    make_basis(n, &t, &b);
+
+    const uint pairs = samples < 8u ? 4u : ((samples + 1u) >> 1);
+    const uint scramble = hash_u32(texel * 0x9e3779b9u);
+    const float min_len2 = fmax(epsilon * epsilon * 4.0f, 1e-12f);
+
+    float accum = 0.0f;
+    uint count = 0u;
+
+    for (uint k = 0u; k < pairs; k++) {
+        const float u1 = ((float)k + 0.5f) / (float)pairs;
+        const float u2 = radical_inverse(k, scramble);
+        // Annulus [0.387 R, R]: avoids dividing by tiny offsets right on the
+        // centre triangle while sampling 85% of the disc area evenly.
+        const float r = radius * sqrt(0.15f + 0.85f * u1);
+        const float phi = 3.1415926535897932f * u2;
+        const float3 u_dir = t * cos(phi) + b * sin(phi);
+
+        float3 p_pos, n_pos, p_neg, n_neg;
+        const bool ok_pos = probe_surface(nodes, order, tris, verts, normals,
+                                          p, n, u_dir, r, epsilon, flip_sign,
+                                          &p_pos, &n_pos);
+        const bool ok_neg = probe_surface(nodes, order, tris, verts, normals,
+                                          p, n, -u_dir, r, epsilon, flip_sign,
+                                          &p_neg, &n_neg);
+
+        if (ok_pos && ok_neg) {
+            const float3 dp = p_pos - p_neg;
+            const float len2 = dot(dp, dp);
+            if (len2 > min_len2) {
+                accum += dot(n_pos - n_neg, dp) / len2;
+                count++;
+            }
+        } else if (ok_pos) {
+            const float3 dp = p_pos - p;
+            const float len2 = dot(dp, dp);
+            if (len2 > min_len2) {
+                accum += dot(n_pos - n, dp) / len2;
+                count++;
+            }
+        } else if (ok_neg) {
+            const float3 dp = p_neg - p;
+            const float len2 = dot(dp, dp);
+            if (len2 > min_len2) {
+                accum += dot(n_neg - n, dp) / len2;
+                count++;
+            }
+        }
     }
 
-    const float3 p = projected_position[texel].xyz;
-    const float3 pl = projected_position[left].xyz, pr = projected_position[right].xyz;
-    const float3 pd = projected_position[down].xyz, pu = projected_position[up].xyz;
-    const float3 nl = projected_normal[left].xyz, nr = projected_normal[right].xyz;
-    const float3 nd = projected_normal[down].xyz, nu = projected_normal[up].xyz;
-
-    const float3 du = pr - pl;
-    const float3 dv = pu - pd;
-    const float lu = fast_length(du), lv = fast_length(dv);
-
-    // A seam: adjacent in the map, far apart on the model. The reference is
-    // the texel's own step, taken from the shorter of the two axes.
-    const float step = fmin(lu, lv);
-    if (lu < 1e-9f || lv < 1e-9f || fmax(lu, lv) > step * 8.0f) {
-        out_curvature[texel] = (float4)(0.5f, 0.5f, 0.5f, 1.0f);
-        return;
-    }
-
-    // Directional derivative of the normal along each axis, in units of
-    // "radians per metre". The sign follows the surface: a bulge turns the
-    // normal away from the direction of travel.
-    const float ku = dot(nr - nl, du / lu) / lu;
-    const float kv = dot(nu - nd, dv / lv) / lv;
-
-    // Mean curvature, scaled by a world-size factor so the map does not change
-    // meaning when the model is scaled.
-    const float mean = (ku + kv) * 0.5f * scale;
-
-    // Then remapped onto 0..1. The default -1..1 puts flat at 0.5, which is
-    // what every consumer of a curvature map expects; narrowing the range is
-    // how a map that came out nearly flat is made readable without baking it
-    // again at a different radius.
+    const float mean = count > 0u ? (accum / (float)count) * radius : 0.0f;
     const float span = high - low;
     const float encoded = span > 1e-6f
                               ? clamp((mean - low) / span, 0.0f, 1.0f)
                               : 0.5f;
     out_curvature[texel] = (float4)(encoded, encoded, encoded, 1.0f);
-    (void)p;
+}
+
+// One seam-aware 3x3 smoothing pass over the curvature map.
+//
+// `sigma > 0` runs an edge-preserving bilateral pass (same idea as Cycles'
+// `curvature_iterations`: small ripples average out, creases survive).
+// `sigma <= 0` runs a plain 3x3 Gaussian blur (`curvature_smooth`).
+//
+// Neighbours outside UV islands and neighbours across UV seams (detected by
+// world-space distance relative to the texel's own local step) are ignored, so
+// empty space and opposite sides of a seam never bleed into the map.
+void kernel curvature_filter(
+    const global float4* gbuffer_position,
+    const global float4* projected_position,
+    const global float4* in_curvature,
+    global float4* out_curvature,
+    const uint texel_offset,
+    const uint texel_count,
+    const uint size,
+    const int step,            // texel stride (1, 2, 3, ... for multi-scale passes)
+    const float sigma,
+    const float min_step)
+{
+    const uint texel = texel_offset + get_global_id(0);
+    if (texel >= texel_count) return;
+    if (gbuffer_position[texel].w < 0.5f) {
+        out_curvature[texel] = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    const int x = (int)(texel % size);
+    const int y = (int)(texel / size);
+    const int isize = (int)size;
+    const float center = in_curvature[texel].x;
+    const float3 p = projected_position[texel].xyz;
+
+    // Local world-space texel spacing from the closest valid cardinal neighbour.
+    float local_step = 1e30f;
+    const int cx[4] = {-1, 1, 0, 0};
+    const int cy[4] = {0, 0, -1, 1};
+    for (int i = 0; i < 4; i++) {
+        const int nx = x + cx[i];
+        const int ny = y + cy[i];
+        if (nx < 0 || ny < 0 || nx >= isize || ny >= isize) continue;
+        const uint nidx = (uint)(ny * isize + nx);
+        if (gbuffer_position[nidx].w < 0.5f) continue;
+        const float d = fast_length(projected_position[nidx].xyz - p);
+        if (d > 1e-9f && d < local_step) local_step = d;
+    }
+    if (local_step >= 1e29f) {
+        out_curvature[texel] = (float4)(center, center, center, 1.0f);
+        return;
+    }
+
+    const int stride = step > 1 ? step : 1;
+    const float seam_limit = fmax(local_step * (float)stride * 6.0f, min_step);
+    const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+
+    float sum = 0.0f;
+    float wsum = 0.0f;
+    for (int dy = -1; dy <= 1; dy++) {
+        const int ny = y + dy * stride;
+        if (ny < 0 || ny >= isize) continue;
+        const float wy = dy == 0 ? 2.0f : 1.0f;
+        for (int dx = -1; dx <= 1; dx++) {
+            const int nx = x + dx * stride;
+            if (nx < 0 || nx >= isize) continue;
+            const uint nidx = (uint)(ny * isize + nx);
+            if (gbuffer_position[nidx].w < 0.5f) continue;
+
+            if (dx != 0 || dy != 0) {
+                // Do not bridge an empty UV gap between two separate islands.
+                if (stride > 1) {
+                    const int mx = x + (dx * stride) / 2;
+                    const int my = y + (dy * stride) / 2;
+                    if (gbuffer_position[(uint)(my * isize + mx)].w < 0.5f) {
+                        continue;
+                    }
+                }
+                const float3 np = projected_position[nidx].xyz;
+                if (fast_length(np - p) > seam_limit) continue;
+            }
+
+            const float v = in_curvature[nidx].x;
+            float w = wy * (dx == 0 ? 2.0f : 1.0f);
+            if (inv_sigma > 0.0f) {
+                const float diff = (v - center) * inv_sigma;
+                w *= exp(-diff * diff);
+            }
+            sum += v * w;
+            wsum += w;
+        }
+    }
+
+    const float out = wsum > 0.0f ? (sum / wsum) : center;
+    out_curvature[texel] = (float4)(out, out, out, 1.0f);
 }
 
 // --- the bake ----------------------------------------------------------------

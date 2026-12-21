@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Putting back the texels Blender's occlusion test drops.
 
-**Measured, in the user's own file.** A single stroke on a smooth
+**Measured, in the user's own file (D156).** A single stroke on a smooth
 1536-face cube at 2048 left 34 texels unpainted inside a solid painted area.
 Every one of them sat on a diagonal `x - y = k` with `k` a multiple of 32 --
 the triangulation diagonal of the mesh's quads, in texels. Turning
@@ -29,13 +29,13 @@ and the rest is reading and writing the image.
 
 **This runs when asked, and never on its own.** The first version ran it after
 every stroke, from the modal's heartbeat -- which is a direct `image.pixels`
-write sitting immediately after Blender's own image-paint undo step, and the
-cost of that is known: a memfile undo step does not contain those
+write sitting immediately after Blender's own image-paint undo step, and D110
+already says what that costs: a memfile undo step does not contain those
 bytes, so the undo stack and the image stop agreeing about what happened. The
 user's Ctrl+Z went to the beginning of the session.
 
 So it goes through `history.py`, which makes it one step of Blender's own
-undo, in order with the strokes around it. One press of the button is
+undo, in order with the strokes around it (D182). One press of the button is
 one Ctrl+Z.
 """
 
@@ -62,7 +62,7 @@ def clean(image, agreement=AGREEMENT, disagreement=DISAGREEMENT, record=True):
     a deliberately thin mark are all left alone. What is left over is a speck,
     and it is replaced by what its neighbours say it should have been.
 
-    `record` makes the clean-up an undo step (history.py): Blender's undo
+    `record` makes the clean-up an undo step (history.py, D182): Blender's undo
     does not see a direct pixel write by itself, and the specks are exactly
     what somebody might want back.
 

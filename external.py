@@ -63,6 +63,8 @@ PARAM_AO_SPREAD = 6
 PARAM_AO_ATTENUATION = 7
 PARAM_CURVATURE_LOW = 8
 PARAM_CURVATURE_HIGH = 9
+PARAM_CURVATURE_ITERATIONS = 10
+PARAM_CURVATURE_SMOOTH = 11
 
 PARAM_COUNT = 16
 
@@ -328,7 +330,7 @@ def low_poly_soup(obj, depsgraph, slots=None, tile=None):
 
     `tile` keeps only the faces on that UDIM tile and moves their UVs back onto
     0..1, which is the only square the baker rasterises. One run per tile
-    leaves the binary exactly as it is.
+    leaves the binary exactly as it is (D181).
     """
     evaluated, mesh, matrix, normal_matrix = _evaluated(obj, depsgraph)
     try:
@@ -785,6 +787,8 @@ def prepare(obj, high, directory, size, samples, maps, options,
     params[PARAM_AO_ATTENUATION] = ATTENUATION.get(options.ao_attenuation, 0.0)
     params[PARAM_CURVATURE_LOW] = options.curvature_low
     params[PARAM_CURVATURE_HIGH] = options.curvature_high
+    params[PARAM_CURVATURE_ITERATIONS] = float(max(0, options.curvature_iterations))
+    params[PARAM_CURVATURE_SMOOTH] = float(max(0, options.curvature_smooth))
 
     key = (obj.name, material.name if material is not None else "", tile)
     path = os.path.join(directory, f"paintr2_{abs(hash(key)):x}.pr2b")

@@ -118,6 +118,10 @@ BINDINGS = (
     Binding('DOWN_ARROW', 'layer_move_down', "Move the layer down", ctrl=True),
 
     Binding('G', 'group_selected', "Group the selected layers", ctrl=True),
+    Binding('D', 'layer_duplicate', "Duplicate the selected layers",
+            context='LAYERS', shift=True),
+    Binding('D', 'layer_duplicate_linked', "Linked-duplicate with shared masks",
+            context='LAYERS', ctrl=True, shift=True),
 
     # On the chrome rather than on the list, because the gesture spans the
     # two panels: copy a layer over the stack, click another material in the
@@ -127,12 +131,14 @@ BINDINGS = (
             ctrl=True),
     Binding('V', 'layer_paste', "Paste them into this material",
             context='CHROME', ctrl=True),
+    Binding('V', 'layer_paste_linked', "Paste with shared masks",
+            context='CHROME', ctrl=True, shift=True),
 
     Binding('M', 'mask_toggle', "Turn the mask off, or back on"),
     Binding('M', 'mask_solo', "Show the mask on its own", shift=True),
     Binding('I', 'layer_solo', "Show this layer on its own"),
 
-    # No Ctrl+Z here. A fill is a step of Blender's own undo now, so
+    # No Ctrl+Z here. A fill is a step of Blender's own undo now (D182), so
     # the key goes to Blender for everything, in the order things were done.
 
     Binding('F1', 'shortcuts', "Show this list", context='CHROME'),

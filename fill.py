@@ -1042,13 +1042,19 @@ class Target:
         self.undo_pixels = grown
 
     def commit_undo(self):
-        """Make this stroke one undo step (history.py), and forget it."""
+        """Make this stroke one undo step (history.py, D182), and forget it."""
         from . import history
 
         targets = self.tiles.values() if self.tiled else (self,)
         parts = [(target.tile, target.undo_bbox, target.undo_pixels)
                  for target in targets if target.undo_pixels is not None]
         history.push_parts(self.image, parts)
+
+        from . import maskpack
+        from . import nodegen
+
+        for affected in maskpack.invalidate_image(self.image.name):
+            nodegen.compile_material(affected)
 
         for target in targets:
             target.undo_bbox = None

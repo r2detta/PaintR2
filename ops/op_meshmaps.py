@@ -10,8 +10,8 @@ Two operators, in the order they are used:
 
 There used to be a third -- `setup_highpoly_bake`, which made the collection
 pair. "Set Models" makes `Paint` and `Paint_high` now, so a second button
-that made a second kind of pair was a second convention to learn for
-nothing. Dropping the high-polys into `Paint_high` is the whole of the setup.
+that made a second kind of pair was a second convention to learn for nothing
+(D142). Dropping the high-polys into `Paint_high` is the whole of the setup.
 
 The pairing rules they both obey live in `paintset.py`, and the bake itself is
 `meshmaps.py`. What is here is the reporting -- which is most of the value,
@@ -56,35 +56,35 @@ def _selected_meshes(context):
     return []
 
 
+def model_bake_enabled(obj):
+    """Whether the model is ticked for baking."""
+    props = getattr(obj, "paintr2", None)
+    return props is None or props.bake_enabled
+
+
 def bake_targets(context):
-    """The models a bake produces maps for: all of them, or the active one.
+    """The models a bake produces maps for: every ticked model.
 
-    Same rule as the export's "Active Model Only": the active object when it
-    is one of the models, otherwise the first -- a bake that was asked for one
-    model makes one, rather than none because the click last landed on a lamp.
+    Each model in the paint set (or the selection outside a paint set) carries
+    its own `Object.paintr2.bake_enabled` flag, on by default so an untouched
+    scene bakes every model. Unticked models keep the maps they have.
     """
-    models = _selected_meshes(context)
-    props = context.scene.paintr2
-    if props.bake_models != 'ACTIVE' or not models:
-        return models
-
-    active = context.active_object
-    return [active] if active in models else models[:1]
+    return [obj for obj in _selected_meshes(context) if model_bake_enabled(obj)]
 
 
 def bake_groups(context):
     """[(material, [models])]: what a bake makes, and who goes into each.
 
-    **Maps are per material, not per model**. A material is a texture
+    **Maps are per material, not per model** (D160). A material is a texture
     set, and every model that carries it shares its texture -- so one map is
     baked for all of them together. Whether their UVs overlap is the
     artist's to keep apart, exactly as it is for the paint.
 
     The materials are those of `bake_targets` that are ticked in the Objects /
-    Materials list (`bake_enabled`); the models in each are every
-    model that carries it. Baking only the active model still has to bake its
-    neighbours that share its material, or their half of the map would be
-    wiped by the half that was asked for.
+    Materials list (`bake_enabled`, D161); the models in each are every
+    model that carries it. Baking a subset of models still has to include
+    neighbours that share one of those materials, or their half of the map
+    would be wiped by the half that was asked for.
     """
     models = _selected_meshes(context)
     order = []
@@ -100,9 +100,17 @@ def bake_groups(context):
 
 
 def bake_enabled(material):
-    """Whether the material is ticked for baking."""
+    """Whether the material is ticked for baking (D161)."""
     document = getattr(material, "paintr2", None)
     return document is None or document.bake_enabled
+
+
+def _high_for(props, obj):
+    """The high-poly `obj` bakes from, or None for a normal bake."""
+    if not props.use_highpoly_bake:
+        return None
+    partner = paintset.find_high(obj, props.highpoly_suffix)
+    return partner.object if partner else None
 
 
 def _no_material(context):
@@ -114,20 +122,15 @@ def _no_material(context):
 def occluders(context, obj):
     """The other models that may shadow `obj`'s AO. Empty for Self Only.
 
-    Drawn from every model, not from `bake_targets`: baking only the active
-    model is a choice about which maps to *make*, and has nothing to say
-    about what those maps see.
+    Drawn from every model, not from `bake_targets`: choosing which models to
+    bake is about which maps to *make*, and has nothing to say about what
+    those maps see.
     """
     props = context.scene.paintr2
     if props.bake_occluders != 'MODELS':
         return []
 
-    high_of = None
-    if props.use_highpoly_bake:
-        def high_of(model):
-            partner = paintset.find_high(model, props.highpoly_suffix)
-            return partner.object if partner else None
-
+    high_of = (lambda model: _high_for(props, model)) if props.use_highpoly_bake else None
     return meshmaps.occluders_for(obj, _selected_meshes(context), high_of)
 
 
@@ -137,15 +140,20 @@ def _dropped_note(names):
     A bake where one of two models produced nothing still opens with
     "Baked N map(s)", and the reason lands at the end of the line behind a
     semicolon, where it reads as a footnote to a success. Naming those models
-    first, in warning colour, is the difference between noticing and not.
+    first, in warning colour, is the difference between noticing and not
+    (D157).
     """
     return f"No map for {', '.join(names)}. "
 
 
-def _why(skipped):
-    """The first reason a bake made nothing -- or, with none on record, the
-    one left: every material in reach was unticked."""
-    return skipped[0] if skipped else "No material is ticked for baking"
+def _why(skipped, context=None):
+    """The first reason a bake made nothing -- or, with none on record,
+    whether no model or no material was ticked."""
+    if skipped:
+        return skipped[0]
+    if context is not None and not bake_targets(context):
+        return "No model is ticked for baking"
+    return "No material is ticked for baking"
 
 
 def _note(names, name):
@@ -153,25 +161,26 @@ def _note(names, name):
         names.append(name)
 
 
-def _bake_with_cycles(context, material, models, wanted, skipped, dropped):
+def _bake_with_cycles(context, material, models, wanted, skipped, dropped,
+                      fallback=None):
     """Bake one material's maps with Cycles. Returns (images, error).
 
     The one place both operators bake through Cycles: the Cycles operator for
     every material, the external one for a material its baker could not be
     started for. What to do with an error is the caller's -- the Cycles
     operator stops, the external one notes it and goes on.
+
+    With Highpoly Bake on, each model that has a partner in `Paint_high` bakes
+    from its high-poly and any model without one falls back to a normal bake
+    (high-poly-only maps such as Normal and Height are skipped for it).
     """
     props = context.scene.paintr2
     parts = []
+    no_high = []
     for obj in models:
-        high = None
-        if props.use_highpoly_bake:
-            partner = paintset.find_high(obj, props.highpoly_suffix)
-            if not partner:
-                _note(skipped, partner.reason)
-                _note(dropped, obj.name)
-                continue
-            high = partner.object
+        high = _high_for(props, obj)
+        if props.use_highpoly_bake and high is None:
+            no_high.append(obj.name)
         parts.append(meshmaps.BakePart(obj, high, occluders(context, obj)))
     if not parts:
         return {}, None
@@ -195,6 +204,9 @@ def _bake_with_cycles(context, material, models, wanted, skipped, dropped):
         return {}, result.error
     if not result.images:
         _note(dropped, material.name)
+    elif fallback is not None:
+        for name in no_high:
+            _note(fallback, name)
     for identifier, reason in result.skipped:
         _note(skipped,
               f"{material.name}: {meshmaps.map_label(identifier)} {reason}")
@@ -220,7 +232,7 @@ class PAINTR2_OT_measure_cage(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(_selected_meshes(context))
+        return bool(bake_targets(context))
 
     def execute(self, context):
         props = context.scene.paintr2
@@ -230,7 +242,7 @@ class PAINTR2_OT_measure_cage(bpy.types.Operator):
         measured = 0
         missing = []
 
-        for obj in _selected_meshes(context):
+        for obj in bake_targets(context):
             partner = paintset.find_high(obj, props.highpoly_suffix)
             if not partner:
                 missing.append(partner.reason)
@@ -323,6 +335,8 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
                 wanted |= ext.MAP_BITS[identifier]
 
             if not wanted:
+                self._done += 1
+                _note(self._dropped, obj.name)
                 continue
 
             try:
@@ -366,18 +380,18 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
         self._queue = [entry for entry in self._queue if entry[0] != material]
         self._pending = {}
         self._done += 1 + len(rest)
-        self._models.update(model.name for model in self._groups.get(material, []))
 
         props = context.scene.paintr2
         wanted = [identifier for identifier in meshmaps.MAP_IDS
                   if getattr(props, "bake_map_" + identifier.lower(), False)]
         images, error = _bake_with_cycles(
             context, material, self._groups.get(material, []), wanted,
-            self._skipped, self._dropped)
+            self._skipped, self._dropped, self._fallback)
         if error is not None:
             _note(self._skipped, f"{material.name}: {error}")
             _note(self._dropped, material.name)
         if images:
+            self._models.update(model.name for model in self._groups.get(material, []))
             self._maps += len(images)
             self._materials += 1
             self._with_cycles += 1
@@ -398,6 +412,7 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
         props = context.scene.paintr2
         self._skipped = []
         self._dropped = []
+        self._fallback = []
         self._done = 0
         self._maps = 0
         self._materials = 0
@@ -419,14 +434,9 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
         for material, models in bake_groups(context):
             self._groups[material] = models
             for obj in models:
-                high = None
-                if props.use_highpoly_bake:
-                    partner = paintset.find_high(obj, props.highpoly_suffix)
-                    if not partner:
-                        _note(self._skipped, partner.reason)
-                        _note(self._dropped, obj.name)
-                        continue
-                    high = partner.object
+                high = _high_for(props, obj)
+                if props.use_highpoly_bake and high is None:
+                    _note(self._fallback, obj.name)
                 # A UDIM material is one run per tile the model has faces on:
                 # the baker rasterises 0..1 and nothing else.
                 for tile in self._tiles(material, obj):
@@ -461,7 +471,7 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
                 self._finish(context)
                 return {'FINISHED'}
             self.report({'ERROR'}, "Nothing to bake. " +
-                        _why(self._skipped))
+                        _why(self._skipped, context))
             self._finish(context)
             return {'CANCELLED'}
 
@@ -532,7 +542,7 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
 
         if self._materials == 0:
             self.report({'ERROR'}, "Nothing baked. " +
-                        _why(self._skipped))
+                        _why(self._skipped, context))
             self._finish(context)
             return {'CANCELLED'}
 
@@ -554,6 +564,9 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
         if self._unstartable:
             note += (f"; {self._with_cycles} material(s) with Cycles - the "
                      f"external baker would not start: {self._unstartable}")
+        normal = [name for name in self._fallback if name in self._models]
+        if normal:
+            note += f"; {len(normal)} model(s) baked normally (no high-poly)"
         if self._skipped:
             note += f"; skipped {len(self._skipped)} - {self._skipped[0]}"
 
@@ -576,12 +589,12 @@ class PAINTR2_OT_bake_mesh_maps_external(bpy.types.Operator):
 
 
 class PAINTR2_OT_bake_mesh_maps(bpy.types.Operator):
-    """Bake the ticked mesh maps, one set per material of the selected models
+    """Bake the ticked mesh maps, one set per material of the ticked models
 
-    Off the model itself, or -- with Highpoly Bake on -- off the matching
-    high-poly. A model with no partner is skipped and named in the report; it
-    is never baked off itself instead, because a map that silently came from
-    the wrong place is worse than no map.
+    Off the model itself, or -- with Highpoly Bake on -- off its matching
+    high-poly in `Paint_high`. Models without a high-poly partner still bake
+    normally (high-poly-only maps such as Normal and Height are skipped for
+    them).
     """
 
     bl_idname = "paintr2.bake_mesh_maps"
@@ -607,6 +620,7 @@ class PAINTR2_OT_bake_mesh_maps(bpy.types.Operator):
         maps = 0
         skipped = []
         dropped = []
+        fallback = []
 
         for name in _no_material(context):
             _note(skipped, f"{name} has no material to bake through")
@@ -614,7 +628,7 @@ class PAINTR2_OT_bake_mesh_maps(bpy.types.Operator):
 
         for material, models in bake_groups(context):
             images, error = _bake_with_cycles(
-                context, material, models, wanted, skipped, dropped)
+                context, material, models, wanted, skipped, dropped, fallback)
             if error is not None:
                 self.report(
                     {'ERROR'},
@@ -628,11 +642,13 @@ class PAINTR2_OT_bake_mesh_maps(bpy.types.Operator):
         if baked == 0:
             self.report(
                 {'ERROR'},
-                "Nothing baked. " + _why(skipped),
+                "Nothing baked. " + _why(skipped, context),
             )
             return {'CANCELLED'}
 
         note = f"Baked {maps} map(s) for {baked} material(s)"
+        if fallback:
+            note += f"; {len(fallback)} model(s) baked normally (no high-poly)"
         if skipped:
             note += f"; skipped {len(skipped)} - {skipped[0]}"
 

@@ -26,6 +26,8 @@ from bpy_extras import view3d_utils
 
 from .. import fill as fill_mod
 from .. import paint
+from .. import paintset
+from .. import proxy
 from .. import session
 from .. import window as window_mod
 
@@ -36,6 +38,49 @@ def _ray(region, rv3d, x, y):
     origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
     direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
     return origin, direction
+
+
+def _active_material_slots(obj, material):
+    """Material slot indices on `obj` holding `material`."""
+    if obj is None or material is None:
+        return []
+    return [i for i, slot in enumerate(obj.material_slots) if slot.material == material]
+
+
+def _face_matches_active(context, evaluated_obj, face_index):
+    """True when `face_index` on `evaluated_obj` belongs to the active paintable target."""
+    scene = getattr(context, "scene", None)
+    orig = getattr(evaluated_obj, "original", evaluated_obj)
+    p_obj = proxy.paint_object(scene)
+    if p_obj is not None:
+        return orig == p_obj
+
+    if paintset.in_set(orig) and not paintset.is_paint_enabled(orig):
+        return False
+
+    active_mat = paint.active_material(context)
+    if active_mat is not None and len(orig.material_slots) > 0:
+        mesh = evaluated_obj.data
+        if mesh is None or not 0 <= face_index < len(mesh.polygons):
+            return False
+        mat_idx = mesh.polygons[face_index].material_index
+        if mat_idx >= len(orig.material_slots):
+            return False
+        return orig.material_slots[mat_idx].material == active_mat
+
+    return True
+
+
+def _filter_faces_to_material(mesh, orig_obj, faces, material):
+    """Restrict polygon index array `faces` to polygons matching `material`."""
+    if material is None or len(orig_obj.material_slots) == 0 or len(faces) == 0:
+        return faces
+    slots = _active_material_slots(orig_obj, material)
+    if not slots:
+        return np.empty(0, dtype=np.int32)
+    mat_indices = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get("material_index", mat_indices)
+    return faces[np.isin(mat_indices[faces], slots)]
 
 
 def hit_test(context, region, rv3d, x, y):
@@ -111,7 +156,7 @@ class FillStroke:
     def _colour(self, context):
         """The brush's colour, or its secondary one while erasing.
 
-        Shared with the brush on purpose. Erase does not use a colour at
+        Shared with the brush on purpose (D69). Erase does not use a colour at
         all -- it takes alpha away -- but reading it keeps the call uniform.
         """
         return tuple(paint.brush_get("color", (1.0, 1.0, 1.0), context) or ())[:3]
@@ -146,12 +191,20 @@ class FillStroke:
             return False
 
         obj, face_index, local = hit
+        if not _face_matches_active(context, obj, face_index):
+            return False
         mesh = obj.data
+        orig = getattr(obj, "original", obj)
+        scene = getattr(context, "scene", None)
+        using_proxy = proxy.is_active(scene)
+        active_mat = paint.active_material(context)
 
         faces, triangles = [], []
         for index, point in fill_mod.click_targets(
             obj, face_index, local, self.mirror_axes
         ):
+            if not _face_matches_active(context, obj, index):
+                continue
             triangle = None
             if self.scope == 'TRIANGLE' and point is not None:
                 triangle = fill_mod.triangle_index_at(mesh, index, point)
@@ -170,6 +223,10 @@ class FillStroke:
             uv = fill_mod.uv_triangles(mesh, triangles=triangles)
         elif faces:
             chosen = np.unique(np.concatenate(faces))
+            if not using_proxy and active_mat is not None and len(orig.material_slots) > 0:
+                chosen = _filter_faces_to_material(mesh, orig, chosen, active_mat)
+                if len(chosen) == 0:
+                    return False
             # A connected part is half turned away from you. Filling that half
             # is right for a material assignment and wrong for something being
             # painted onto what you can see, so it is a switch.
@@ -215,14 +272,18 @@ class FillStroke:
         if not self.active or region is None or rv3d is None or len(shape) < 3:
             return False
 
-        obj = context.active_object
-        if obj is None or obj.type != 'MESH':
-            return False
+        scene = getattr(context, "scene", None)
+        p_obj = proxy.paint_object(scene)
+        active_mat = paint.active_material(context)
+        if p_obj is not None:
+            targets = [p_obj]
+        elif paintset.paint_objects(scene) and active_mat is not None:
+            targets = paintset.paintable_objects(active_mat, scene)
+        else:
+            obj = context.active_object
+            targets = [obj] if obj is not None and obj.type == 'MESH' else []
 
-        depsgraph = context.evaluated_depsgraph_get()
-        evaluated = obj.evaluated_get(depsgraph)
-        mesh = evaluated.data
-        if mesh is None or not len(mesh.polygons):
+        if not targets:
             return False
 
         # Only asked for when it is going to be used: the direction comes
@@ -236,33 +297,54 @@ class FillStroke:
             )
             direction = tuple(view)
 
-        hit = fill_mod.faces_in_shape(
-            evaluated, shape, rv3d.perspective_matrix,
-            region.width, region.height,
-            front_only=front_only,
-            view_direction=direction,
-        )
-        if len(hit) == 0:
-            return False
-
-        # Mirroring is a click-time thing: the shape is already on screen and
-        # the user drew it over what they meant. Expanding the scope is not --
-        # a lasso touching one polygon of a part means that part.
-        faces = []
-        for index in hit:
-            index = int(index)
-            key = (obj.name, self._key(mesh, index, None))
-            if key in self.done:
+        depsgraph = context.evaluated_depsgraph_get()
+        uv_chunks = []
+        for target_obj in targets:
+            evaluated = target_obj.evaluated_get(depsgraph)
+            mesh = evaluated.data
+            if mesh is None or not len(mesh.polygons):
                 continue
-            self.done.add(key)
-            faces.append(fill_mod.face_set(mesh, index, self.scope))
 
-        if not faces:
+            hit = fill_mod.faces_in_shape(
+                evaluated, shape, rv3d.perspective_matrix,
+                region.width, region.height,
+                front_only=front_only,
+                view_direction=direction,
+            )
+            if len(hit) == 0:
+                continue
+
+            if p_obj is None and active_mat is not None and len(target_obj.material_slots) > 0:
+                hit = _filter_faces_to_material(mesh, target_obj, hit, active_mat)
+                if len(hit) == 0:
+                    continue
+
+            faces = []
+            for index in hit:
+                index = int(index)
+                key = (target_obj.name, self._key(mesh, index, None))
+                if key in self.done:
+                    continue
+                self.done.add(key)
+                faces.append(fill_mod.face_set(mesh, index, self.scope))
+
+            if not faces:
+                continue
+
+            chosen = np.unique(np.concatenate(faces))
+            if p_obj is None and active_mat is not None and len(target_obj.material_slots) > 0:
+                chosen = _filter_faces_to_material(mesh, target_obj, chosen, active_mat)
+                if len(chosen) == 0:
+                    continue
+
+            chunk = fill_mod.uv_triangles(mesh, chosen)
+            if len(chunk) > 0:
+                uv_chunks.append(chunk)
+
+        if not uv_chunks:
             return False
 
-        uv = fill_mod.uv_triangles(mesh, np.unique(np.concatenate(faces)))
-        if len(uv) == 0:
-            return False
+        uv = np.concatenate(uv_chunks, axis=0) if len(uv_chunks) > 1 else uv_chunks[0]
 
         settings = self.settings
         erasing = settings.mode == 'ERASE'
@@ -310,9 +392,9 @@ class FillStroke:
     def finish(self):
         """Close the stroke off. One undo step for the whole sweep.
 
-        A step of Blender's own undo, made by history.py. A plain
+        A step of Blender's own undo, made by history.py (D182). A plain
         `ed.undo_push` is not enough: a memfile step does not carry pixels,
-        so Ctrl+Z after a fill stepped past it without undoing it.
+        so Ctrl+Z after a fill stepped past it without undoing it (D110).
         """
         if not self.touched:
             return

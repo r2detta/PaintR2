@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Pixel edits made from Python, as steps on Blender's own undo stack.
+"""Pixel edits made from Python, as steps on Blender's own undo stack (D182).
 
 A brush stroke goes through Blender's image undo. A fill, a speck clean-up or
 a mask invert writes `image.pixels` from Python, and Blender's undo knows
-nothing of that write. Keeping those edits on a ring of our own gave
+nothing of that write. Keeping those edits on a ring of our own (D110) gave
 two undo stacks with nobody keeping their order: Ctrl+Z took the fills back
 first whatever came after them. It also left Blender's image undo holding a
 copy of the image from *before* the fill, which the next brush undo restored
@@ -41,7 +41,8 @@ done again.
 
 Measured in a real window with simulated keys: plain image with and without a
 stroke before the fill, and a UDIM fill on a tile the stroke before it did not
-touch. Undo and redo come back through every state in order.
+touch. Undo and redo come back through every state in order
+(`tests/probe_undo_order.py`).
 
 In the background there is no undo stack, so nothing is pushed there;
 `undo()` and `redo()` do directly what the handlers do, for the tests.
@@ -89,9 +90,49 @@ _steps = []
 _serial = 0
 
 
+# Bidirectional rename neighbors: name -> [other_names].
+_aliases = {}
+
+
 def clear():
     """Forget everything. A new file has a new undo stack."""
     _steps.clear()
+    _aliases.clear()
+
+
+def rename_image(old_name, new_name):
+    """Record a rename so existing history steps still find the image."""
+    if not old_name or not new_name or old_name == new_name:
+        return
+    left = _aliases.setdefault(old_name, [])
+    if new_name not in left:
+        left.append(new_name)
+    right = _aliases.setdefault(new_name, [])
+    if old_name not in right:
+        right.append(old_name)
+
+
+def _find_image(name):
+    """Resolve `name` in `bpy.data.images`, following recorded renames."""
+    image = bpy.data.images.get(name)
+    if image is not None:
+        return image
+    if name not in _aliases:
+        return None
+    visited = {name}
+    queue = list(_aliases[name])
+    while queue:
+        candidate = queue.pop(0)
+        if candidate in visited:
+            continue
+        visited.add(candidate)
+        image = bpy.data.images.get(candidate)
+        if image is not None:
+            return image
+        for nxt in _aliases.get(candidate, ()):
+            if nxt not in visited:
+                queue.append(nxt)
+    return None
 
 
 def depth():
@@ -168,17 +209,20 @@ def _guard_image(image):
         pointer = image.as_pointer()
         uid = image.session_uid
     except (ReferenceError, AttributeError):
-        return
+        return False
     if not pointer or ctypes.c_uint32.from_address(pointer + _SESSION_UID_OFFSET).value != uid:
         if not _layout_reported:
             _layout_reported = True
             print("[PaintR2] this Blender's ID layout is not the one the undo guard "
                   "knows; painted layers may lose strokes on Ctrl+Z")
-        return
+        return False
+    cleared = False
     for offset in _RECALC_OFFSETS:
         cell = ctypes.c_uint32.from_address(pointer + offset)
         if cell.value & _RECALC_SOURCE:
             cell.value &= ~_RECALC_SOURCE
+            cleared = True
+    return cleared
 
 
 def guard_images(images=None):
@@ -193,8 +237,8 @@ def guard_images(images=None):
                 seen[image.name] = image
         images = seen.values()
     for image in images:
-        if image is not None:
-            _guard_image(image)
+        if image is not None and _guard_image(image):
+            _invalidate_mask_pack(image.name)
 
 
 def push_memfile(message):
@@ -332,6 +376,14 @@ def _resize(image, size, all_udims):
 # --- taking it back -----------------------------------------------------------
 
 
+def _invalidate_mask_pack(image_name):
+    from . import maskpack
+    from . import nodegen
+
+    for material in maskpack.invalidate_image(image_name):
+        nodegen.compile_material(material)
+
+
 def _take_back(step, force=False):
     """Put `step`'s rectangles back where they are still the edit's own.
 
@@ -341,7 +393,7 @@ def _take_back(step, force=False):
     """
     from . import udim
 
-    image = bpy.data.images.get(step.image_name)
+    image = _find_image(step.image_name)
     if image is None:
         return False
 
@@ -367,6 +419,7 @@ def _take_back(step, force=False):
 
     step.after = after
     _guard_image(image)
+    _invalidate_mask_pack(image.name)
     return True
 
 
@@ -374,19 +427,23 @@ def _put_forward(step):
     """`redo()` without Blender: write what the undo found there."""
     from . import udim
 
-    image = bpy.data.images.get(step.image_name)
+    image = _find_image(step.image_name)
     if image is None or not step.after:
         return False
     for tile, (x0, y0, x1, y1), pixels in step.after:
         frame = udim.read(image, tile)
         frame[y0:y1, x0:x1] = pixels
         udim.write(image, tile, frame)
+    _invalidate_mask_pack(image.name)
     return True
 
 
 @persistent
 def on_undo(*_args):
     """Blender just went back: take back the edits whose serial it undid."""
+    from . import maskpack
+
+    maskpack.reconcile_after_undo()
     for step in reversed(list(_steps)):
         serial = _scene_serial(step.scene_name)
         if step.applied and serial is not None and step.serial > serial:
@@ -398,11 +455,16 @@ def on_undo(*_args):
 @persistent
 def on_redo(*_args):
     """Blender just went forward. Its step put the pixels back itself."""
+    from . import maskpack
+
+    maskpack.reconcile_after_undo()
     for step in _steps:
         serial = _scene_serial(step.scene_name)
         if not step.applied and serial is not None and step.serial <= serial:
             step.applied = True
             step.after = None
+            image = _find_image(step.image_name)
+            _invalidate_mask_pack(image.name if image is not None else step.image_name)
 
 
 def undo():

@@ -16,7 +16,9 @@ from bpy.app.handlers import persistent
 
 from . import history
 from . import isolation
+from . import maskpack
 from . import paintset
+from . import proxy
 from . import session
 from . import storage
 from . import window as window_mod
@@ -32,6 +34,7 @@ def _drop_session():
 
 @persistent
 def _on_load_pre(*_args):
+    maskpack.clear()
     _drop_session()
 
 
@@ -47,23 +50,27 @@ def _on_load_post(*_args):
         scene.paintr2.session_was_open = False
 
     # A file from before the marker has its set in the `Paint` collection;
-    # those models are marked here, once per scene.
+    # those models are marked here, once per scene (D185).
     paintset.migrate()
 
     # And it opens on the PaintR2 workspace, with no session behind it. The
-    # window goes back to the workspace the session came from.
+    # window goes back to the workspace the session came from (D166).
     window_mod.cleanup_stale_workspaces()
 
     # And a file saved mid-session opens with half the scene hidden and no
     # window to say why. The record of what was hidden is on the scene for
-    # exactly this: there is no session here, so there is nothing for
+    # exactly this (D144): there is no session here, so there is nothing for
     # the isolation to be *for*, and it is undone. Opening the window again
     # re-isolates in one step.
+    # Remove any stray paint proxies saved into the file before restoring
+    # object visibility (D189).
+    proxy.cleanup_stale(bpy.context)
+
     if scene is not None and hasattr(scene, "paintr2"):
         if len(scene.paintr2.hidden_objects):
             isolation.restore(bpy.context)
 
-    # Solo is a way of looking at a stack, not part of it. A file that
+    # Solo is a way of looking at a stack, not part of it (D108). A file that
     # opens onto one grey layer, with the reason two windows away, is a bug
     # report; so the view goes back to the whole stack on load.
     for material in bpy.data.materials:
@@ -71,6 +78,8 @@ def _on_load_post(*_args):
         if document is None or document.solo_mode == 'NONE':
             continue
         document.solo_clear()
+
+    maskpack.restore_after_load()
 
 
 @persistent
@@ -81,12 +90,14 @@ def _on_exit_pre(*_args):
 @persistent
 def _on_save_pre(*_args):
     """Painted layers only exist in memory until something writes them out."""
+    proxy.suspend_for_save()
     storage.on_save_pre()
 
 
 @persistent
 def _on_save_post(*_args):
     storage.on_save_post()
+    proxy.resume_after_save()
 
 
 _HANDLERS = (

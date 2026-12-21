@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Blender's property rows, drawn by us.
 
-None of Blender's own regions may show inside a PaintR2 window, so
+D64 says none of Blender's own regions may show inside a PaintR2 window, so
 the four brush popovers -- Brush, Stroke, Falloff, Cursor -- are drawn here
 instead, bound to the very same RNA properties. What Blender lays out with
 ``layout.prop()`` under ``use_property_split``, this module lays out by hand:
@@ -50,10 +50,10 @@ Row kinds
 ``curve``      the falloff curve editor              -- ``samples``, ``points``
 ``vector``     several numbers on one row, side by side -- ``fields``: a list
                of ``value`` rows, each with its component in its key
-               (``position[1]``) and a ``prefix`` drawn inside it ("Y")
+               (``position[1]``, D150) and a ``prefix`` drawn inside it ("Y")
 ``chips``      independent toggles, drawn as segments -- ``chips``: a list of
                ``{owner, key, value, label, desc}``; the full row width, no
-               label column. A layer's channels.
+               label column. A layer's channels (09_PLAN S4).
 
 A ``bool`` row with ``full`` drops the label column: the box at the left edge,
 its text across the row -- a list of checkboxes rather than a setting.
@@ -987,6 +987,7 @@ class PropertyPanel(Widget):
             field[0], field[1], field[2], field[3],
             text=str(row.get("value") or ""),
             over=self._overlay_root(),
+            press_x=event.mouse_x,
         )
 
     def _draw_color(self, row, rect, active):
@@ -1857,7 +1858,7 @@ def _row_id(row):
     being enough when Texture and Texture Mask became two sections of one
     panel -- both carry `angle`, both carry `offset[0]`, and a drag that
     matched on the key alone lit up two rows and could not say which it had
-    hold of.
+    hold of (D154).
     """
     key = row.get("key")
     return None if not key else (row.get("owner"), key)

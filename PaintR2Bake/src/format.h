@@ -64,6 +64,10 @@ enum Param {
     // The curvature range mapped onto 0..1. Outside it the map clamps.
     kParamCurvatureLow = 8,
     kParamCurvatureHigh = 9,
+    // Post-curvature seam-aware smoothing passes on the curvature map:
+    // edge-preserving bilateral iterations, then plain Gaussian blur passes.
+    kParamCurvatureIterations = 10,
+    kParamCurvatureSmooth = 11,
 };
 
 #pragma pack(push, 1)

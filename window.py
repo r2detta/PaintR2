@@ -7,7 +7,7 @@ Blender's Python API cannot register a new editor type, and there is no
 "blank window" to ask for. PaintR2 used to open a second top-level window
 (`wm.window_new_main`) and strip it down. Closing that window left the focus
 to the compositor, and on GNOME it went to whichever application had been used
-last rather than back to Blender -- with no API to ask for it back.
+last rather than back to Blender -- with no API to ask for it back (D166).
 
 So PaintR2 now takes over the window it is opened from. The window is:
 
@@ -61,7 +61,7 @@ HOST_SPACE_CLASS_NAME = "SpaceView3D"
 # Regions of the host editor that must be hidden, so the viewport fills the
 # whole area and PaintR2 draws every piece of chrome itself.
 #
-# ALL of them. This is a rule, not a preference.
+# ALL of them. This is a rule, not a preference -- see D64 and CLAUDE.md.
 # Keeping any Blender region inside our window was tried three times and broke
 # the interface three times: the tool header stacked a second dark strip on
 # ours, the asset shelf ate the bottom of the canvas, and in Object mode the
@@ -102,6 +102,7 @@ _OVERLAY_FLAGS = (
 _WATCHDOG_INTERVAL = 0.5
 
 _draw_error_reported = False
+_sampling_offscreen = False
 
 # Fingerprint of the state the chrome mirrors but does not own; see
 # `poll_external_changes`.
@@ -137,7 +138,7 @@ def _region_is_visible(region):
 
 
 # Region types already asked to go away, and not yet seen gone. One request
-# per appearance is the whole rule -- see `_hide_regions`.
+# per appearance is the whole rule -- see D77 and `_hide_regions`.
 _hide_asked = set()
 
 # Icon artwork read off disk: {name: Image} and {name: GPUTexture}. `None`
@@ -182,8 +183,8 @@ def _hide_regions(area, space):
             continue
 
         # The flag agreeing that the region is up is the second half of the
-        # guard: writing False to something already hidden is what goes
-        # wrong, and the size alone is too slow to be trusted twice.
+        # guard: writing False to something already hidden is what D64 warns
+        # about, and the size alone is too slow to be trusted twice.
         try:
             if getattr(space, flag) is False:
                 continue
@@ -237,7 +238,7 @@ def keep_host_stripped():
     The first time the object enters Texture Paint the shelf is laid out, and
     a strip of brush thumbnails with catalog tabs above it appears across the
     bottom of our canvas -- a piece of Blender interface inside the window,
-    which is not allowed. The tool header comes back the same way.
+    which D64 does not allow. The tool header comes back the same way.
 
     So the regions are re-checked on the modal timer instead of only at spawn.
     A pass is one dict of the area's regions and a size test each; once
@@ -264,6 +265,9 @@ def keep_host_stripped():
 def _draw_callback():
     """Fires for every editor of the host type; bails out unless it is ours."""
     global _draw_error_reported
+
+    if _sampling_offscreen:
+        return
 
     state = session.state
     if state.root is None:
@@ -344,7 +348,7 @@ def _draw_callback():
 
         state.root.sync_brush(_brush_info(context))
         # Built once, shown twice: the strip's popovers and the panel beside
-        # the layers are the same rows.
+        # the layers are the same rows (D154).
         brush_panels = _brush_panels(context)
         state.root.sync_brush_panels(brush_panels)
         state.root.sync_brush_properties(_brush_property_rows(brush_panels))
@@ -361,6 +365,8 @@ def _draw_callback():
         _draw_fill_preview(context)
 
         state.root.draw()
+        if state.root.needs_redraw:
+            session.tag_redraw_soon()
     except Exception:
         # A raising draw handler spams the console once per frame, so report
         # it once and shut the interface down rather than flood the log.
@@ -378,22 +384,26 @@ _fade_target = 0
 
 
 def _follow_active_object(context):
-    """Re-aim the fade when the active object has changed. Cheap when it has not.
-
-    Called from the draw callback, so the comparison is what matters: it runs
-    on every redraw and does nothing on all but the one where the selection
-    moved. `sync_fade` itself only recompiles the materials whose answer
-    flipped, and it goes through `request_compile`, so the rebuild happens on
-    a timer rather than inside the draw.
-    """
+    """Re-aim the fade when active object, material or paint ticks change."""
     global _fade_target
 
+    from . import paint, paintset
+
     obj = getattr(context, "active_object", None)
-    pointer = obj.as_pointer() if obj is not None else 0
-    if pointer == _fade_target:
+    mat = paint.active_material(context)
+    flags = tuple(
+        (o.name, paintset.is_paint_enabled(o))
+        for o in paintset.paint_objects(getattr(context, "scene", None))
+    )
+    signature = (
+        obj.as_pointer() if obj is not None else 0,
+        mat.name if mat is not None else "",
+        flags,
+    )
+    if signature == _fade_target:
         return
 
-    _fade_target = pointer
+    _fade_target = signature
     isolation.sync_fade(context)
 
 
@@ -404,7 +414,7 @@ def _follow_active_object(context):
 # bar and the Info editor -- and PaintR2 has stripped every region of the host
 # area, so both of those are one pixel wide. A bake wrote six textures and the
 # only thing the user could see was ten seconds of a frozen window; "it does
-# not work" was the correct reading of the evidence.
+# not work" was the correct reading of the evidence (D158).
 _notice = ("", 0.0)
 NOTICE_SECONDS = 10.0
 
@@ -427,21 +437,31 @@ def _status_text(context):
     if message and time.monotonic() < until:
         return message
 
+    from . import paint, paintset, proxy
+
     obj = getattr(context, "active_object", None)
     if obj is None:
         return "No active object"
 
     mode = obj.mode.replace("_", " ").title()
-    text = f"{obj.name}  -  {mode}"
+    material = paint.active_material(context)
 
-    material = obj.active_material
+    if proxy.is_proxy(obj):
+        enabled = paintset.paintable_objects(material, getattr(context, "scene", None))
+        if material is None:
+            return f"No material  -  {mode}"
+        if len(enabled) == 1:
+            return f"{enabled[0].name}  -  {mode}  |  {material.name}"
+        return f"{material.name}  ({len(enabled)} models)  -  {mode}"
+
+    text = f"{obj.name}  -  {mode}"
     if material is not None:
         text += f"  |  {material.name}"
 
     return text
 
 
-def _effect_rows(layer, layer_index, document, on_mask):
+def _effect_rows(layer, layer_index, document, on_mask, ref_counts=None):
     """One row per effect on the selected half of `layer`.
 
     One half at a time, and only the selected one. Both stacks at once was
@@ -454,6 +474,7 @@ def _effect_rows(layer, layer_index, document, on_mask):
     and this is that half's filters. Nothing selected shows nothing, which is
     the honest reading of "no filters here to look at".
     """
+    from . import clipboard
     from . import effects as effects_mod
 
     stack = effects_mod.visible_stack(layer, on_mask)
@@ -481,6 +502,11 @@ def _effect_rows(layer, layer_index, document, on_mask):
             "kind": (effect.pattern.kind
                      if effect.effect_type == 'PATTERN' else None),
             "effect_type": effect.effect_type,
+            "image_shared": bool(
+                on_mask
+                and effect.effect_type == 'PAINT'
+                and clipboard.is_image_shared(effect.image, ref_counts)
+            ),
             "has_mask": False,
             "mask_procedural": False,
             "mask_on": True,
@@ -495,12 +521,25 @@ def _effect_rows(layer, layer_index, document, on_mask):
     return out
 
 
+def _layer_has_shared_mask(layer, ref_counts):
+    from . import clipboard
+
+    if clipboard.is_image_shared(layer.mask_image, ref_counts):
+        return True
+    return any(
+        effect.effect_type == 'PAINT'
+        and clipboard.is_image_shared(effect.image, ref_counts)
+        for effect in layer.mask_effects
+    )
+
+
 def _layer_rows(context):
     """Snapshot the active stack as plain dicts for the interface.
 
     Plain data on purpose: RNA wrappers are transient, so nothing that
     outlives this call may hold one. Returns (rows, active_index, active_info).
     """
+    from . import clipboard
     from . import document as doc
     from . import effects as effects_mod
     from . import paint
@@ -509,6 +548,8 @@ def _layer_rows(context):
     if document is None:
         return [], -1, None
 
+    ref_counts = clipboard.image_ref_counts()
+
     # A collapsed group's contents are skipped, so a row's position in this
     # list is NOT its position in the stack any more -- every row carries the
     # index it came from and the interface hands that number back.
@@ -516,7 +557,7 @@ def _layer_rows(context):
 
     from . import nodegen
 
-    # The rows show one channel's blend and opacity at a time.
+    # The rows show one channel's blend and opacity at a time (09_PLAN S5).
     channel = document.view_channel
     blend_modes = nodegen.blend_modes_for(channel)
 
@@ -528,6 +569,10 @@ def _layer_rows(context):
         # A group carries every channel of its children, so it always has a
         # blend and an opacity to show.
         present = layer.layer_type == 'GROUP' or layer.writes(channel)
+        subtree_shared = any(
+            _layer_has_shared_mask(document.layers[pos], ref_counts)
+            for pos in document.subtree(index)
+        )
         rows.append(
             {
                 "index": index,
@@ -563,6 +608,8 @@ def _layer_rows(context):
                 # A painted mask specifically: only that one is a file the
                 # row menu can offer to write out.
                 "paint_mask": layer.mask_image is not None,
+                "mask_shared": clipboard.is_image_shared(layer.mask_image, ref_counts),
+                "subtree_has_shared_masks": subtree_shared,
                 "mask_procedural": layer.mask_procedural.enabled,
                 "mask_on": layer.mask_enabled,
                 # Which half of this layer is selected, if it is the active
@@ -593,7 +640,7 @@ def _layer_rows(context):
         if index == document.active_index and layer.active_part != 'NONE':
             rows.extend(
                 _effect_rows(layer, index, document,
-                             layer.active_part == 'MASK')
+                             layer.active_part == 'MASK', ref_counts)
             )
 
         if layer.layer_type == 'GROUP' and not layer.expanded:
@@ -604,6 +651,12 @@ def _layer_rows(context):
     active_layer = document.active_layer
     active_info = None
     if active_layer is not None:
+        sel_blocks = document.top_blocks(document.selected_indices())
+        sel_shared = any(
+            _layer_has_shared_mask(document.layers[pos], ref_counts)
+            for block in sel_blocks
+            for pos in document.subtree(block)
+        )
         # `has_mask` is either kind; the menus need to know which, because the
         # two can be added, removed and inverted independently.
         active_info = {
@@ -615,6 +668,7 @@ def _layer_rows(context):
             "has_children": document.subtree_end(document.active_index)
             > document.active_index + 1,
             "selected_count": len(document.selected_indices()),
+            "selection_has_shared_masks": sel_shared,
             # Which half is selected, so the Effect button can say whether it
             # has anywhere to put what it would add.
             "part": active_layer.active_part,
@@ -644,56 +698,49 @@ def _layer_rows(context):
 
 
 def _target_rows(context):
-    """The Objects / Materials panel's two lists, as plain dicts.
+    """The Objects / Materials panel's two lists, material-first (D189).
 
-    Both read Blender's own state: the models are what is in the `Paint`
-    collection, the materials are the active object's slots, and which one of
-    each is active is the view layer's active object and that object's active
-    material index. Nothing here is a second record of anything.
+    `materials` lists every unique material across the paint set. `objects`
+    lists every model in the set with its paint checkbox and whether it uses
+    the active material so non-matching models can dim without jumping.
     """
+    from . import paint
     from . import paintset
     from . import prepare
 
-    active = getattr(context, "active_object", None)
+    scene = getattr(context, "scene", None)
+    active_mat = paint.active_material(context)
+
+    paint_objs = paintset.paint_objects(scene)
+    enabled_objs = [obj for obj in paint_objs if paintset.is_paint_enabled(obj)]
+    solo_name = enabled_objs[0].name if len(enabled_objs) == 1 else None
 
     objects = []
     active_object = -1
-    for index, obj in enumerate(paintset.paint_objects()):
-        if obj is active:
+    for index, obj in enumerate(paint_objs):
+        if obj.name == solo_name:
             active_object = index
         objects.append({
             "name": obj.name,
             "materials": len(obj.material_slots),
             "no_uv": not obj.data.uv_layers,
+            "paint": paintset.is_paint_enabled(obj),
+            "uses_active": paintset.object_uses_material(obj, active_mat),
         })
 
     materials = []
     active_material = -1
-    if active is not None and active.type == 'MESH':
-        for index, slot in enumerate(active.material_slots):
-            material = slot.material
-            if index == active.active_material_index:
-                active_material = len(materials)
-
-            if material is None:
-                materials.append({
-                    "name": f"<empty slot {index + 1}>",
-                    "slot": index,
-                    "layers": 0,
-                    "prepared": False,
-                    "color": None,
-                })
-                continue
-
-            document = material.paintr2
-            materials.append({
-                "name": material.name,
-                "slot": index,
-                "layers": len(document.layers),
-                "prepared": prepare.is_paint_material(material),
-                "color": tuple(material.diffuse_color),
-                "bake": document.bake_enabled,
-            })
+    for material in paintset.paint_materials(scene):
+        if material == active_mat:
+            active_material = len(materials)
+        document = material.paintr2
+        materials.append({
+            "name": material.name,
+            "layers": len(document.layers),
+            "prepared": prepare.is_paint_material(material),
+            "color": tuple(material.diffuse_color),
+            "bake": document.bake_enabled,
+        })
 
     return objects, materials, active_object, active_material
 
@@ -702,17 +749,37 @@ def _select_object(name):
     _run(f"select {name}", bpy.ops.paintr2.select_object, name=name)
 
 
-def _select_material(slot):
-    _run(f"select material slot {slot}",
-         bpy.ops.paintr2.select_material, index=slot)
+def _toggle_model_paint(name):
+    _run(f"toggle paint {name}", bpy.ops.paintr2.toggle_model_paint, name=name)
 
 
-def _toggle_material_bake(slot):
-    """Tick or untick a material for the mesh map bake."""
-    obj = getattr(bpy.context, "active_object", None)
-    if obj is None or not 0 <= slot < len(obj.material_slots):
-        return
-    material = obj.material_slots[slot].material
+def _solo_model_paint(name):
+    _run(f"solo paint {name}", bpy.ops.paintr2.solo_model_paint, name=name)
+
+
+def _set_all_models_paint(enabled):
+    _run("set all models paint", bpy.ops.paintr2.set_all_models_paint,
+         enabled=bool(enabled))
+
+
+def _select_material(target):
+    if isinstance(target, int):
+        _run(f"select material slot {target}",
+             bpy.ops.paintr2.select_material, index=target)
+    else:
+        _run(f"select material {target}",
+             bpy.ops.paintr2.select_material, name=str(target))
+
+
+def _toggle_material_bake(target):
+    """Tick or untick a material for the mesh map bake (D161)."""
+    material = None
+    if isinstance(target, int):
+        obj = getattr(bpy.context, "active_object", None)
+        if obj is not None and 0 <= target < len(obj.material_slots):
+            material = obj.material_slots[target].material
+    else:
+        material = bpy.data.materials.get(str(target))
     if material is None:
         return
     document = material.paintr2
@@ -731,12 +798,30 @@ def _copy_layers():
     return clipboard.has_content()
 
 
-def _paste_layers():
+def _paste_layers(linked=False):
     """True when something was pasted."""
     if not bpy.ops.paintr2.layer_paste.poll():
         return False
-    _run("paste layers", bpy.ops.paintr2.layer_paste)
+    _run("paste layers", bpy.ops.paintr2.layer_paste, linked=bool(linked))
     return True
+
+
+def _duplicate_layers(linked=False):
+    """True when something was duplicated."""
+    if not bpy.ops.paintr2.layer_duplicate.poll():
+        return False
+    _run("duplicate layers", bpy.ops.paintr2.layer_duplicate, linked=bool(linked))
+    return True
+
+
+def _make_mask_unique(effect_index=-1):
+    """Detach a shared mask or mask paint effect into its own image."""
+    _run("make mask unique", bpy.ops.paintr2.mask_make_unique, effect_index=int(effect_index))
+
+
+def _unlink_masks():
+    """Detach shared masks in the selected layers/groups."""
+    _run("unlink masks", bpy.ops.paintr2.layer_unlink_masks)
 
 
 def _procedural_block(owner, proc, label, context, with_color):
@@ -744,7 +829,7 @@ def _procedural_block(owner, proc, label, context, with_color):
 
     Built from `procedural.param_names`, so a new kind of pattern shows up
     here without this function being touched -- the panel is the parameter
-    list, in order, described straight off the RNA definitions.
+    list, in order, described straight off the RNA definitions (D67).
     """
     from . import procedural
 
@@ -799,14 +884,14 @@ _CHIP_LABELS = {
 
 def _channel_rows(context):
     """The Properties block: which channels the active layer writes to, and
-    the value it writes.
+    the value it writes (09_PLAN S4).
 
     A row of chips first -- one per channel, pressed when the layer writes to
     it -- then one value row per pressed chip, in CHANNELS order. Switching a
     chip off keeps the value; switching it back on is the same layer again.
 
     Blend mode and opacity are deliberately not here: they are on the layer
-    row, for the channel the picker shows. Two copies of one control are
+    row, for the channel the picker shows (S5). Two copies of one control are
     two things to keep in step, and a fuller panel than anyone asked for.
 
     What each channel's value row is:
@@ -815,7 +900,7 @@ def _channel_rows(context):
       colour is its image; nothing on a pattern, whose colours are in the
       Pattern block below.
     * Roughness, Metallic, Height -- a slider. On a pattern it is how much:
-      the pattern times this value.
+      the pattern times this value (R1).
     * Normal -- a swatch holding the normal as a colour, flat (0.5, 0.5, 1)
       to begin with. Flat under Detail or Combine changes nothing; under
       Normal it flattens what is beneath, inside the mask.
@@ -834,12 +919,12 @@ def _channel_rows(context):
 
     painted = layer.layer_type == 'PAINT'
     # An adjustment has chips and nothing under them: it has no value of its
-    # own, it changes the channels it is switched on for.
+    # own, it changes the channels it is switched on for (R4).
     adjusting = layer.layer_type == 'ADJUSTMENT'
     pattern = layer.layer_type == 'PROCEDURAL'
     from_nodes = pattern and procedural.edits_in_graph(layer.procedural.kind)
 
-    # A paint layer writes Base Color and nothing else: the other chips
+    # A paint layer writes Base Color and nothing else (S2): the other chips
     # would be switches that do nothing.
     offered = ('BASE_COLOR',) if painted else doc.CHANNEL_IDS
 
@@ -888,9 +973,9 @@ def _channel_rows(context):
 def _channel_value_rows(layer, identifier, context):
     """The rows for one switched-on channel of a non-paint layer.
 
-    On a Fill a channel can hold an image: without
+    On a Fill a channel can hold an image (10_PLAN_CHANNEL_IMAGES): without
     one, the value row carries an image icon at its end; with one, the slot
-    replaces Base Color's and Normal's value and sits under the slider
+    replaces Base Color's and Normal's value (Q8) and sits under the slider
     of the others, which becomes the image's multiplier. A Normal image's
     DirectX switch is in the Parameters block, not here.
     """
@@ -948,7 +1033,7 @@ def _vector_row(owner, key, components, context):
 
 def _projection_panel(layer, context):
     """The Parameters block: how the layer's images are read. One block for
-    all of them, folded until opened.
+    all of them (Q3), folded until opened.
 
     Projection first -- UV shows the two axes a UV map has, Planar all three
     and the axis it projects along -- then, when Normal holds an image, the
@@ -962,7 +1047,7 @@ def _projection_panel(layer, context):
     axes = (0, 1, 2) if planar else (0, 1)
     turns = (0, 1, 2) if planar else (2,)
     # One row per vector, its components side by side (the user's ask) --
-    # each field still carries its own key, `position[1]`.
+    # each field still carries its own key, `position[1]` (D150).
     for key, components in (("position", axes), ("rotation", turns),
                             ("scale", axes)):
         rows.append(_vector_row('projection', key, components, context))
@@ -990,7 +1075,7 @@ def _projection_panel(layer, context):
 def _adjustment_rows(context):
     """The Adjustment block: which kind, and its parameters.
 
-    Built the same way the pattern block is: a kind, then the names in
+    Built the same way the pattern block is (D67): a kind, then the names in
     `ADJUSTMENT_PARAMS` in order, each row described off its RNA definition.
     Adding a kind adds no layout here.
     """
@@ -1075,9 +1160,9 @@ def _effect_property_rows(context):
     """The selected effect's parameters, or [] when none is selected.
 
     Built the same way everything else in this panel is: the parameter names
-    come from the registry, the ranges and tooltips off the RNA
-    definitions. A filter added to `adjustment.KINDS` shows up here without
-    this function being touched.
+    come from the registry, the ranges and tooltips off the RNA definitions
+    (D67). A filter added to `adjustment.KINDS` shows up here without this
+    function being touched.
     """
     from . import adjustment
     from . import paint
@@ -1096,7 +1181,7 @@ def _effect_property_rows(context):
         "kind": 'label',
         "label": f"{effect.label()}  --  on the {where}",
     }]
-    # Which channels a content effect acts on: the same chips
+    # Which channels a content effect acts on (09_PLAN R4): the same chips
     # the layer has. A mask is one factor for every channel, so a mask
     # effect has none.
     if not document.active_on_mask:
@@ -1205,8 +1290,8 @@ def _procedural_rows(context):
 
 # --- icons from files -------------------------------------------------------
 #
-# Icons started as vector drawings; the rule now is "a file wins, the vector
-# is the fallback". This is the reading half of it. `gui/icons.py` never opens a
+# D58 chose vector icons; 4.7b turns that into "a file wins, the vector is the
+# fallback". This is the reading half of it. `gui/icons.py` never opens a
 # datablock -- it holds a name-to-texture dict that this module fills, the same
 # arrangement as the layer thumbnails.
 #
@@ -1223,7 +1308,7 @@ def icon_folders():
 
     Two folders rather than one so a folder holding two redrawn icons is a
     working set: everything it does not carry comes from the package, and
-    everything neither carries is drawn.
+    everything neither carries is drawn (D87).
     """
     folders = []
 
@@ -1584,7 +1669,7 @@ def _box_select_layers(indices, extend=False):
         document.active_index = min(wanted)
         document.active_effect = -1
         # A band picks layers, never a half of one: with several selected
-        # there is no layer for a half to belong to.
+        # there is no layer for a half to belong to (D80).
         document.set_active_part('NONE')
 
     paint.auto_sync_mode()
@@ -1607,7 +1692,7 @@ def _toggle_layer(index):
 #
 # Every one of these goes through `paint.brush_owner`, never straight to the
 # brush: unified paint settings own colour and size by default, and writing
-# `brush.color` in that state is a silent no-op.
+# `brush.color` in that state is a silent no-op. See D65.
 
 
 # The largest size the strip's slider reaches, in pixels. Blender's own soft
@@ -1730,8 +1815,16 @@ def poll_external_changes(context=None):
     """
     global _external_signature
 
+    ctx = context or bpy.context
+    if session.state.is_open:
+        from . import proxy
+
+        if proxy.needs_sync(ctx):
+            proxy.sync(ctx)
+            return True
+
     try:
-        signature = _external_state(context or bpy.context)
+        signature = _external_state(ctx)
     except (AttributeError, KeyError, RuntimeError):
         # Mid-teardown, or no scene yet. Nothing to redraw for.
         return False
@@ -1765,11 +1858,105 @@ def _set_brush_blend(value):
 def _set_brush_color(color):
     from . import paint
     paint.brush_set("color", tuple(color)[:3])
+    session.tag_redraw()
 
 
 def _set_brush_secondary_color(color):
     from . import paint
     paint.brush_set("secondary_color", tuple(color)[:3])
+    session.tag_redraw()
+
+
+def _sample_viewport_pixel(mouse_x, mouse_y):
+    """Sample a display-referred RGB pixel from the live 3D viewport via offscreen.
+
+    In Blender 5.2's `POST_PIXEL` draw pass, the active framebuffer only holds
+    the region overlay/UI plane (`alpha=0` over the 3D scene). Rendering a tiny
+    5x5 sub-frustum around `(mouse_x, mouse_y)` outside `POST_PIXEL` returns the
+    actual colour-managed viewport pixel including the compiled shader stack.
+    """
+    global _sampling_offscreen
+
+    area = session.find_area()
+    region = session.find_region(area)
+    space = session.find_space(area)
+    rv3d = getattr(space, "region_3d", None) if space is not None else None
+    scene = getattr(bpy.context, "scene", None)
+    view_layer = getattr(bpy.context, "view_layer", None)
+    if (
+        area is None
+        or region is None
+        or space is None
+        or rv3d is None
+        or scene is None
+        or view_layer is None
+    ):
+        return None
+    if region.width <= 0 or region.height <= 0:
+        return None
+    if not (0 <= mouse_x < region.width and 0 <= mouse_y < region.height):
+        return None
+
+    import gpu
+    from mathutils import Matrix
+
+    size = 5
+    cx = size // 2
+    rw, rh = float(region.width), float(region.height)
+    ndc_x = ((mouse_x + 0.5) / rw) * 2.0 - 1.0
+    ndc_y = ((mouse_y + 0.5) / rh) * 2.0 - 1.0
+    sx = rw / float(size)
+    sy = rh / float(size)
+    crop = Matrix((
+        (sx, 0.0, 0.0, -ndc_x * sx),
+        (0.0, sy, 0.0, -ndc_y * sy),
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, 0.0, 0.0, 1.0),
+    ))
+    projection = crop @ rv3d.window_matrix
+
+    offscreen = None
+    _sampling_offscreen = True
+    try:
+        offscreen = gpu.types.GPUOffScreen(size, size)
+        offscreen.draw_view3d(
+            scene,
+            view_layer,
+            space,
+            region,
+            rv3d.view_matrix,
+            projection,
+            do_color_management=True,
+            draw_background=True,
+        )
+        with offscreen.bind():
+            fb = gpu.state.active_framebuffer_get()
+            buf = fb.read_color(cx, cx, 1, 1, 3, 0, 'FLOAT')
+            buf.dimensions = 3
+            return (float(buf[0]), float(buf[1]), float(buf[2]))
+    except (RuntimeError, SystemError, ValueError, AttributeError):
+        return None
+    finally:
+        if offscreen is not None:
+            offscreen.free()
+        _sampling_offscreen = False
+
+
+def _get_clipboard():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return ""
+    return str(getattr(wm, "clipboard", "") or "")
+
+
+def _set_clipboard(text):
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    try:
+        wm.clipboard = str(text)
+    except (AttributeError, TypeError):
+        pass
 
 
 def _swap_brush_colors():
@@ -1817,8 +2004,8 @@ def _set_brush_pressure(which, enabled):
 # Three tools, one setting group. Polygon Fill, Mesh Fill and UV Island Fill
 # differ in exactly one thing -- how far a click reaches -- so the strip is
 # built once and told which scope property it is currently showing. Everything
-# else about them is shared, and the colour is shared with the brush as
-# well, which is why no colour appears in `PR2_FillSettings`.
+# else about them is shared, and the colour is shared with the brush as well
+# (D69), which is why no colour appears in `PR2_FillSettings`.
 
 
 _FILL_SCOPE_PROPERTIES = {
@@ -1911,7 +2098,7 @@ def fill_scope(context=None):
 #
 # `overlay.show_wireframes` is Blender's own Overlays > Geometry > Wireframe,
 # written on our host space -- the same property its popover writes, so the two
-# never disagree. Its companion `wireframe_threshold` defaults to 1.0,
+# never disagree (D65). Its companion `wireframe_threshold` defaults to 1.0,
 # which means every face edge, and that is exactly what a fill tool wants: you
 # cannot aim at a polygon you cannot see.
 
@@ -1994,7 +2181,7 @@ def release_wireframe():
 # place a colour can come from is the theme -- and a theme is
 # application-wide.
 #
-# Hence the borrowing rule: the four theme colours the wireframe can
+# Hence the borrowing rule (D76): the four theme colours the wireframe can
 # draw in are written while the PaintR2 window has the wireframe up, and put
 # back the moment it does not. Which of the four is used depends on the
 # object's state -- active, selected, plain, or in edit mode -- so all four
@@ -2277,7 +2464,7 @@ def _fill_info(context):
 # They sit together because they answer the same question -- "why does the
 # paint look like that" -- and the answer is nearly always one of the two.
 #
-# Every row is built the same way the brush popovers are: described from
+# Every row is built the same way the brush popovers are (D67): described from
 # RNA on each redraw, so range, precision, subtype and tooltip come from the
 # property rather than from anything typed here.
 
@@ -2447,6 +2634,66 @@ def _shader_rows(context):
     return _compact(rows)
 
 
+def _bake_model_rows(context):
+    """The Bake page's model list: one foldable panel, a checkbox per model
+    top to bottom. Taller than `theme.DIALOG_LIST_MAX_HEIGHT`, it scrolls
+    inside the panel.
+
+    The header carries All / None and the ticked count: "Models  (2/4)".
+    With Highpoly Bake on, models that have a matching high-poly are marked
+    so the split between high-poly and normal bake is visible up front.
+
+    Hidden when there is a single ticked model -- nothing to choose.
+    """
+    from . import paintset
+    from .ops import op_meshmaps
+
+    models = op_meshmaps._selected_meshes(context)
+    if len(models) < 2 and all(op_meshmaps.model_bake_enabled(m) for m in models):
+        return []
+
+    props = context.scene.paintr2
+    use_high = props.use_highpoly_bake
+    suffix = props.highpoly_suffix
+
+    rows = []
+    for model in models:
+        partner = paintset.find_high(model, suffix) if use_high else None
+        if use_high and partner:
+            text = f"{model.name}  (high)"
+            desc = f"Bake {model.name} from {partner.object.name}"
+        elif use_high:
+            text = model.name
+            desc = (f"Bake {model.name} normally "
+                    f"(no high-poly in {paintset.HIGH})")
+        else:
+            text = model.name
+            desc = f"Include {model.name} when baking mesh maps"
+
+        row = _row(f"obj:{model.name}", "bake_enabled", label="",
+                   text=text, context=context)
+        if row is not None:
+            row["full"] = True
+            row["desc"] = desc
+            rows.append(row)
+
+    on = sum(1 for m in models if op_meshmaps.model_bake_enabled(m))
+    return [{
+        "kind": 'panel',
+        "key": "bake_models",
+        "label": f"Models  ({on}/{len(models)})",
+        "open": True,
+        "max_height": theme.DIALOG_LIST_MAX_HEIGHT,
+        "rows": _compact(rows),
+        "actions": [
+            {"label": "All", "action": ('bake_select', True),
+             "desc": "Tick every model for baking"},
+            {"label": "None", "action": ('bake_select', False),
+             "desc": "Untick every model"},
+        ],
+    }]
+
+
 def _map_rows(context):
     """The Maps block: what to bake, and what has been baked.
 
@@ -2472,17 +2719,18 @@ def _map_rows(context):
     rows = [
         _row('scene', "mesh_map_resolution", label="Size", context=context),
         _row('scene', "mesh_map_backend", label="Baker", context=context),
-        # The two questions a bake of more than one model has to answer:
-        # which of them get maps, and whether they shadow one another.
-        _row('scene', "bake_models", label="Bake", context=context),
         _row('scene', "bake_occluders", label="Occlusion", context=context),
         # Settings of the bake as a whole, up here with the others, so the
         # only rows below the map checkboxes are each map's own panel.
         _row('scene', "bake_margin", label="Margin", context=context),
         _row('scene', "bake_margin_type", label="", context=context),
         _separator(),
-        _row('scene', "use_highpoly_bake", context=context),
     ]
+    model_rows = _bake_model_rows(context)
+    if model_rows:
+        rows.extend(model_rows)
+        rows.append(_separator())
+    rows.append(_row('scene', "use_highpoly_bake", context=context))
     if props.use_highpoly_bake:
         rows.extend(_highpoly_rows(context, obj))
     rows.append(_separator())
@@ -2565,6 +2813,8 @@ def _map_rows(context):
             "label": "Curvature",
             "open": False,
             "rows": _compact([
+                _row('scene', "mesh_map_samples", label="Samples",
+                     active=use_external, context=context),
                 _row('scene', "curvature_radius", label="Radius",
                      active=use_external, context=context),
                 _row('scene', "curvature_radius_relative", active=use_external,
@@ -2574,12 +2824,10 @@ def _map_rows(context):
                 _row('scene', "curvature_high", label="Range Max",
                      active=use_external, context=context),
                 _separator(),
-                # These two are the Cycles path's own smoothing, and they are
-                # the only curvature controls it has.
-                _row('scene', "curvature_iterations", active=not use_external,
-                     context=context),
-                _row('scene', "curvature_smooth", active=not use_external,
-                     context=context),
+                # Both bakers smooth curvature: the external baker runs
+                # seam-aware passes on the map, Cycles runs them on the mesh.
+                _row('scene', "curvature_iterations", context=context),
+                _row('scene', "curvature_smooth", context=context),
             ]),
         })
 
@@ -2601,36 +2849,42 @@ def _map_rows(context):
     rows.append(_separator())
 
     # What stops the bake, said before the button rather than after it.
+    from .ops import op_meshmaps
+
+    models = op_meshmaps._selected_meshes(context)
+    targets = op_meshmaps.bake_targets(context)
+    groups = op_meshmaps.bake_groups(context)
+
     problem = ""
-    if obj is None or obj.type != 'MESH':
+    if not models:
         problem = "Select a mesh object"
-    elif not obj.data.uv_layers:
+    elif not targets:
+        problem = "No model ticked for baking"
+    elif not any(m.data.uv_layers for m in targets):
         problem = "No UV map - unwrap first"
     elif props.mesh_map_backend == 'EXTERNAL' and binary is None:
         problem = "External baker not installed"
     elif not any(getattr(props, "bake_map_" + i.lower())
                  for i in meshmaps.MAP_IDS):
         problem = "No map selected"
-    else:
-        from .ops import op_meshmaps
-        if not op_meshmaps.bake_groups(context):
+    elif not groups:
+        if any(meshmaps.materials_of(m) for m in targets):
             problem = "No material ticked for baking"
+        else:
+            problem = "No material to bake through"
 
     if problem:
         rows.append({"kind": 'label', "label": problem, "active": False})
 
     # Counted by the operator's own rule, so the button cannot promise a
     # different number of texture sets than the bake then makes. Maps are
-    # per material, so that is what is counted.
-    from .ops import op_meshmaps
-    groups = op_meshmaps.bake_groups(context)
-
+    # per material, so that is what is counted (D160).
     rows.append({
         "kind": 'button',
         "label": "Bake Mesh Maps" if len(groups) <= 1
         else f"Bake {len(groups)} Materials",
-        "desc": "Bake the ticked maps, one set per material of the models "
-                "the Bake row names",
+        "desc": "Bake the ticked maps, one set per material of the ticked "
+                "models",
         "action": ('bake_maps',),
         "active": not problem,
     })
@@ -2656,22 +2910,39 @@ def _highpoly_rows(context, obj):
     """
     from . import paintset
 
+    from .ops import op_meshmaps
+
     props = context.scene.paintr2
     suffix = props.highpoly_suffix
+    targets = op_meshmaps.bake_targets(context)
 
-    collection, note = paintset.status(obj, suffix)
-    rows = [{
-        "kind": 'label',
-        "label": f"{collection}  {note}".strip() or "No pair",
-        "active": bool(collection),
-    }]
-
-    from .ops import op_meshmaps
+    if len(targets) > 1:
+        paired = sum(1 for m in targets if paintset.find_high(m, suffix))
+        normal = len(targets) - paired
+        if paired == len(targets):
+            label = f"{paired}/{len(targets)} models have a high-poly"
+        elif paired > 0:
+            label = f"{paired}/{len(targets)} high-poly, {normal} normal"
+        else:
+            label = f"0/{len(targets)} high-poly - all bake normally"
+        rows = [{
+            "kind": 'label',
+            "label": label,
+            "active": paired > 0,
+        }]
+    else:
+        shown = targets[0] if targets else obj
+        collection, note = paintset.status(shown, suffix)
+        rows = [{
+            "kind": 'label',
+            "label": f"{collection}  {note}".strip() or "No pair",
+            "active": bool(collection),
+        }]
 
     settings = [
         _row('scene', "highpoly_suffix", label="Suffix", context=context),
         # No button makes the pair: Set Models makes the high collection
-        # beside the paint one, and the rest is naming.
+        # beside the paint one, and the rest is naming (D142).
         {"kind": 'label', "label": f"High-polys go in {paintset.HIGH},",
          "active": False},
         {"kind": 'label', "label": f"named <model>{suffix}",
@@ -2686,7 +2957,7 @@ def _highpoly_rows(context, obj):
             "desc": "Measure the pairs and fill in Extrusion and Max Ray "
                     "Distance",
             "action": ('measure_cage',),
-            "active": bool(op_meshmaps._selected_meshes(context)),
+            "active": bool(targets),
         },
     ]
 
@@ -2820,7 +3091,7 @@ def _export_material_list(context):
 
 
 def _export_material_rows(context):
-    """The export dialog's material list: one foldable panel,
+    """The export dialog's material list (12_PLAN S1): one foldable panel,
     a checkbox per material top to bottom, grouped under a foldable panel per
     model when there is more than one. Taller than
     `theme.DIALOG_LIST_MAX_HEIGHT`, it scrolls inside the dialog.
@@ -2877,6 +3148,44 @@ def _export_material_rows(context):
     return [header("export_materials", "", distinct, "", inner, limit)]
 
 
+def _export_affix_preview(context):
+    """Build a sample exported filename showing the active prefix/suffix."""
+    from . import bake
+    from . import document as doc
+    from . import udim
+    from .ops import op_export
+
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return ""
+    props = scene.paintr2
+    prefix, suffix = props.export_affix()
+
+    sample_mat = None
+    sample_channel = 'BASE_COLOR'
+    for _obj, materials in _export_material_list(context):
+        for material in materials:
+            if material.paintr2.export_enabled:
+                sample_mat = material
+                break
+        if sample_mat is not None:
+            break
+
+    if sample_mat is not None:
+        channels = props.export_channels(sample_mat.paintr2)
+        if channels:
+            sample_channel = channels[0]
+        base = bake.bake_image_name(sample_mat, sample_channel)
+        tiles = udim.tiles_for(sample_mat)
+        tile = f".{tiles[0]}" if tiles else ""
+    else:
+        base = f"Material_{doc.channel_suffix(sample_channel)}"
+        tile = ""
+
+    ext = bake.FILE_FORMATS.get(props.export_format, ".png")
+    return bake.export_stem(base, prefix=prefix, suffix=suffix) + tile + ext
+
+
 def _export_dialog_rows(context):
     """What the export dialog asks before it bakes anything.
 
@@ -2894,14 +3203,14 @@ def _export_dialog_rows(context):
         _row('scene', "bake_margin", label="Margin", context=context),
     ]
 
-    # Which texture sets to write.
+    # Which texture sets to write (12_PLAN S1).
     materials = _export_material_rows(context)
     if materials:
         rows.append(_separator())
         rows.extend(materials)
 
     # Which channels to write: one row of chips rather than five checkboxes
-    #. The Normal format sits under them only while Normal is ticked.
+    # (R7). The Normal format sits under them only while Normal is ticked.
     from . import document as doc
 
     props = scene.paintr2
@@ -2920,6 +3229,20 @@ def _export_dialog_rows(context):
     if props.export_normal:
         rows.append(_row('scene', "export_normal_format", label="Normal",
                          kind='enum_row', context=context))
+
+    rows.append(_separator())
+    rows.append(_row('scene', "export_use_affix", label="Prefix / Suffix",
+                     context=context))
+    if props.export_use_affix:
+        rows.append(_row('scene', "export_affix_mode", label="Position",
+                         kind='enum_row', context=context))
+        rows.append(_row('scene', "export_affix_text", label="Text",
+                         context=context))
+        rows.append({
+            "kind": 'label',
+            "label": f"Preview: {_export_affix_preview(context)}",
+            "active": False,
+        })
     return _compact(rows)
 
 
@@ -2937,7 +3260,7 @@ def _export_summary(context):
     A confirm button that is about to produce six files should say six, and a
     confirm button that would produce none should not be pressable. Both were
     the same bug: the window gave no account of the work either before or
-    after it ran.
+    after it ran (D158).
     """
     scene = getattr(context, "scene", None)
     if scene is None:
@@ -3048,6 +3371,15 @@ def _display_action(action, *args):
     """Everything in the Display panel that is not a plain property write."""
     scene = getattr(bpy.context, "scene", None)
     if scene is None:
+        return
+
+    if action == 'bake_select':
+        # All / None on the Bake page's model list.
+        from .ops import op_meshmaps
+        value = bool(args[0])
+        for obj in op_meshmaps._selected_meshes(bpy.context):
+            obj.paintr2.bake_enabled = value
+        session.tag_redraw()
         return
 
     if action == 'export_select':
@@ -3262,7 +3594,13 @@ def update_fill_preview(context, region, rv3d, x, y):
     global _fill_preview
 
     from . import fill as fill_mod
-    from .ops.op_fill import hit_test
+    from . import paint
+    from .ops.op_fill import (
+        _face_matches_active,
+        _filter_faces_to_material,
+        hit_test,
+    )
+    from . import proxy
 
     if not is_fill_tool(context) or region is None or rv3d is None:
         return clear_fill_preview()
@@ -3282,7 +3620,13 @@ def update_fill_preview(context, region, rv3d, x, y):
         return clear_fill_preview()
 
     obj, face_index, local = hit
+    if not _face_matches_active(context, obj, face_index):
+        return clear_fill_preview()
     mesh = obj.data
+    orig = getattr(obj, "original", obj)
+    scene = getattr(context, "scene", None)
+    using_proxy = proxy.is_active(scene)
+    active_mat = paint.active_material(context)
     scope = fill_scope(context)
 
     # The mirror planes turn one hover into as many as eight face sets, and the
@@ -3296,6 +3640,8 @@ def update_fill_preview(context, region, rv3d, x, y):
 
     keys, faces, triangles = [], [], []
     for index, point in targets:
+        if not _face_matches_active(context, obj, index):
+            continue
         triangle = None
         if scope == 'TRIANGLE':
             triangle = fill_mod.triangle_index_at(mesh, index, point)
@@ -3328,6 +3674,10 @@ def update_fill_preview(context, region, rv3d, x, y):
         vertices = fill_mod.face_triangles_3d(mesh, triangles=triangles)
     elif faces:
         chosen = np.unique(np.concatenate(faces))
+        if not using_proxy and active_mat is not None and len(orig.material_slots) > 0:
+            chosen = _filter_faces_to_material(mesh, orig, chosen, active_mat)
+            if len(chosen) == 0:
+                return clear_fill_preview()
         # The preview answers "what would this click fill", so it has to make
         # the same cut the fill will -- a highlight that shows the far side of
         # the model lighting up and then does not fill it is a lie.
@@ -3414,7 +3764,7 @@ def _draw_fill_preview(context):
 # --- the brush popovers ------------------------------------------------------
 #
 # Blender's tool header carries four popovers -- Brush, Stroke, Falloff and
-# Cursor -- and that header is kept out of our window, so they are rebuilt
+# Cursor -- and D64 keeps that header out of our window, so they are rebuilt
 # here. Not approximated: every row below is the same RNA property Blender's
 # own panel writes, drawn under the same conditions, in the same order. The
 # sources are `bl_ui/properties_paint_common.py` (StrokePanel, FalloffPanel,
@@ -3532,7 +3882,7 @@ def _panel_owner(owner, key="", context=None):
     if owner in ('tex_data', 'tex_mask_data'):
         # The texture datablock in that slot -- what the texture *is*, as
         # against where the slot puts it. Blender keeps this in the Properties
-        # editor's Texture tab, which this window puts out of reach.
+        # editor's Texture tab, which D64 puts out of reach (D153).
         brush = paint.active_brush(context)
         if brush is None:
             return None
@@ -3575,6 +3925,11 @@ def _panel_owner(owner, key="", context=None):
         if owner == 'effect_pattern':
             return effect.pattern
         return effect
+    if owner.startswith('obj:'):
+        # One model's per-object settings, by name: the Bake page's model
+        # list ticks every model of the paint set independently.
+        obj = bpy.data.objects.get(owner[4:])
+        return None if obj is None else obj.paintr2
     if owner.startswith('mat:'):
         # One material's document, by name: the export dialog's material
         # chips list the whole paint set, not just the active slot.
@@ -3583,7 +3938,7 @@ def _panel_owner(owner, key="", context=None):
     if owner == 'scene':
         # The scene-level PaintR2 block: bake resolution, which maps, samples.
         # Written from the window's Bake panel and from the sidebar alike --
-        # the same property, so the two can never disagree.
+        # the same property, so the two can never disagree (D65).
         scene = getattr(context, "scene", None)
         return None if scene is None else scene.paintr2
     if owner == 'display':
@@ -3687,7 +4042,7 @@ def _row(owner, key, label=None, text=None, slider=False, active=True,
         if prop.array_length >= 3 and index is None:
             # The subtype says which space the numbers are in: COLOR is scene
             # linear and is encoded for the screen, COLOR_GAMMA already is
-            # what the screen shows.
+            # what the screen shows (D168).
             row.update(kind='color', value=tuple(value),
                        gamma=prop.subtype == 'COLOR_GAMMA')
             return row
@@ -3989,11 +4344,11 @@ def _stencil_rows(owner, texture):
 def _texture_data_rows(owner, texture, context):
     """The texture datablock's own settings: what it *is*, not where it lands.
 
-    Blender keeps these in the Properties editor's Texture tab, and that tab
-    is kept out of this window -- so without them a brush texture made here
+    Blender keeps these in the Properties editor's Texture tab, and D64 keeps
+    that tab out of this window -- so without them a brush texture made here
     is a datablock with nothing in it and no way to fill it. Which is exactly
     what the first version shipped: New made an Image texture holding no
-    image, and nothing on the panel could reach it.
+    image, and nothing on the panel could reach it (D153).
 
     Returns nothing at all when the slot is empty. There is no texture to
     describe, and a sub-panel that opens onto "Type: None" is a row that
@@ -4055,7 +4410,7 @@ def _preview_row(texture):
     preview renderer -- a job that fills `texture.preview` for textures its
     own UI is drawing, and for no others. Measured: `preview_ensure()` on a
     Clouds texture nothing is showing comes back 0x0 with no pixels in it. So
-    that route is no use to a window that draws none of Blender's UI.
+    that route is no use to a window that draws none of Blender's UI (D64).
 
     The texture is asked directly instead, which is the better answer anyway:
     what is on screen is the function a stroke reads, not a render of it.
@@ -4224,8 +4579,8 @@ def _texture_panel_rows(context, brush):
     datablock with `template_ID_preview`, a grid of thumbnails; this is the
     same choice drawn as the list it is, because a preview grid needs Blender's
     preview images in a GPU texture and `gpu.texture.from_image` is the one
-    call this window cannot make freely. Same property either way, so the
-    pick lands in the same place.
+    call this window cannot make freely (see the icon note in 03_ROADMAP.md).
+    Same property either way, so the pick lands in the same place.
     """
     slot = brush.texture_slot
 
@@ -4547,9 +4902,9 @@ def _options_panel_rows(context):
     return _compact([
         # Blender's occlusion test drops texels that sit on the edge two
         # triangles share, and the specks it leaves are what a stroke looks
-        # like on a dense mesh from far away. Asked for, never
-        # automatic: a pixel write between Blender's undo steps is exactly
-        # what breaks, and it cost the user their undo stack once already.
+        # like on a dense mesh from far away (D156). Asked for, never
+        # automatic: a pixel write between Blender's undo steps is what D110
+        # is about, and it cost the user their undo stack once already.
         {"kind": 'button', "label": "Clean Specks", "action": 'despeckle'},
         _separator(),
         _row('settings', "seam_bleed", label="Bleed", context=context),
@@ -4618,7 +4973,7 @@ def _brush_property_rows(panels):
     -- open, change one thing, close -- and this is the panel you leave open
     beside the layers while painting. They are fed from the same specs, so a
     value changed in one is the same value in the other and there is no second
-    description to drift.
+    description to drift (D154).
 
     Brush is open and the rest are shut. Seven sections unrolled at once is a
     wall of rows nobody asked for, and Brush is the one holding what a stroke
@@ -4689,7 +5044,7 @@ def _writable(owner, holder, key):
     Blender's essentials brushes are linked, and a linked datablock may not
     point at a local one, so putting a texture on one does not fail -- it does
     nothing at all. The brush becomes this file's own first, and the row
-    writes to that.
+    writes to that (D149).
 
     Only pointer rows go through this. Every other brush property writes to a
     linked brush without complaint, which is why the other popovers never
@@ -4882,7 +5237,7 @@ def _new_datablock(owner, key):
     _set_panel_prop(owner, key, texture.name)
 
     # The write can still be refused -- a brush that could not be localized
-    # takes nothing. Leaving the texture behind would put a datablock
+    # (D149) takes nothing. Leaving the texture behind would put a datablock
     # nobody asked for in the user's file, once per click.
     holder = _panel_owner(owner, key)
     if holder is None or getattr(holder, key, None) is not texture:
@@ -4905,7 +5260,8 @@ def _set_symmetry(axis, enabled):
     Writes the mesh's own `use_mesh_mirror_*` -- an alias of
     `mesh.use_mirror_*`, and the property Blender's own Symmetry panel writes.
     `ImagePaint.use_symmetry_*` exists and is writable and does nothing in
-    texture paint; wiring to it once already cost a release.
+    texture paint; wiring to it once already cost a release. See D60 and the
+    regression test in tests/test_symmetry.py.
     """
     obj = _mirror_object()
     prop = _MIRROR_PROPERTIES.get(axis)
@@ -4916,6 +5272,12 @@ def _set_symmetry(axis, enabled):
         setattr(obj, prop, bool(enabled))
     except (AttributeError, TypeError):
         pass
+
+    scene = getattr(bpy.context, "scene", None)
+    if scene is not None and hasattr(scene, "paintr2") and (
+        session.state.is_open or obj.get("_paintr2_proxy")
+    ):
+        setattr(scene.paintr2, f"mirror_{axis.lower()}", bool(enabled))
 
 
 def _set_symmetry_planes(enabled):
@@ -4933,7 +5295,7 @@ def _set_symmetry_planes(enabled):
 # A slider drag writes the property on every move, and an undo step per move
 # is a stack nobody wants. So the setters below only say that a document edit
 # happened; the modal pushes one step for it once the interaction is over --
-# the button is up and no menu or picker is open. Without a step of
+# the button is up and no menu or picker is open (D182). Without a step of
 # its own the edit was undone together with whatever came before it.
 
 # The owners `_set_panel_prop` writes that belong to the document: the layer,
@@ -4977,7 +5339,7 @@ def _run(description, operator, *args, **kwargs):
     none of its own (`WM_operator_call_py` raises `op_undo_depth`): adding a
     layer from these panels was never a step, and Ctrl+Z after it went back
     past whatever came before it too. Pushing it here rather than asking
-    Blender to is what lets `history.guard_images` run first.
+    Blender to is what lets `history.guard_images` run first (D182).
     """
     from . import history
 
@@ -5035,7 +5397,9 @@ def _set_panel_width(side, width):
 
     key = {'LAYERS': "right_panel_width",
            'BRUSH': "brush_panel_width",
-           'PROPERTIES': "properties_height"}.get(side, "left_panel_width")
+           'PROPERTIES': "properties_height",
+           'MODELS': "models_height",
+           'MATERIALS': "materials_height"}.get(side, "left_panel_width")
     if getattr(ui_state, key) != int(width):
         setattr(ui_state, key, int(width))
 
@@ -5136,12 +5500,14 @@ def _reorder_layer(source, after, depth, inside=False):
     if document is None:
         return
 
-    # `inside` is a drop onto a group: the block goes to the top of it, which
-    # is the gap right after the group's own row. Otherwise the drop was
-    # between two rows and lands past everything the row above owns.
+    # `inside` is a drop onto a group, and `depth > after.depth` is a drop into
+    # the gap right under an open group's header: in both cases the block goes
+    # to the top of that group (`after + 1`). Otherwise the drop was between
+    # two rows and lands past everything the row above owns.
     if after < 0:
         gap = 0
-    elif inside:
+    elif inside or (0 <= after < len(document.layers)
+                    and depth > document.layers[after].depth):
         gap = after + 1
     else:
         gap = document.subtree_end(after)
@@ -5225,7 +5591,7 @@ def _view_channel():
 
 
 def _set_blend(index, identifier):
-    """A row's blend, in the channel the rows are showing."""
+    """A row's blend, in the channel the rows are showing (09_PLAN S5)."""
     layer = _layer_at(index)
     if layer is None:
         return
@@ -5260,7 +5626,7 @@ def _set_view_channel(identifier):
 def _channel_picker(context):
     """(items, value, dimmed) for the channel picker in the Layers title.
 
-    Dimmed are the channels no layer writes to yet: still
+    Dimmed are the channels no layer writes to yet (09_PLAN S3): still
     there, still choosable, saying "nothing uses this".
     """
     from . import document as doc
@@ -5294,7 +5660,7 @@ def _set_fill_color(index, color):
 # --- the shader graph editor -------------------------------------------------
 #
 # The one place Blender's own interface is allowed near this window, and the
-# distinction that makes it allowed is exact: no Blender region inside
+# distinction that makes it allowed is exact: D64 says no Blender region inside
 # *our* region. This is not inside it. It is a second editor beside ours, with
 # its own header and its own everything, and the boundary between the two is a
 # Blender area split -- the same thing that separates any two editors.
@@ -5505,10 +5871,9 @@ def _layer_panel_action(action, *_args):
         # it here means the button always opens on something.
         tree = effect.pattern.node_tree
         if tree is None:
-            from . import procedural
+            from . import paint, procedural
 
-            obj = getattr(bpy.context, "active_object", None)
-            material = obj.active_material if obj is not None else None
+            material = paint.active_material(bpy.context)
             if material is not None:
                 tree = procedural.ensure_custom_tree(
                     effect.pattern, material, effect.label()
@@ -5645,7 +6010,7 @@ def _stop_watchdog():
 #
 # PaintR2 opens inside the window it was asked from, by switching that window
 # to a workspace of its own, and gives the window back by switching to the
-# workspace it was on. It used to open a second top-level window, and
+# workspace it was on (D166). It used to open a second top-level window, and
 # closing that one left the focus to the compositor: on GNOME it went to
 # whatever application had last been used, not to Blender.
 #
@@ -5653,20 +6018,20 @@ def _stop_watchdog():
 # Viewport -- appended fresh on every open and removed on every close.
 # Duplicating the user's workspace instead copies every layout it has
 # collected, and reducing it to one editor needs `screen.area_close` on a
-# screen that is already showing.
+# screen that is already showing. See scripts/make_paintr2_workspace.py.
 #
 # Measured, and the reason this is written the way it is:
 #
 #   * `window.workspace = ws` does not switch there and then. It stores the
 #     workspace and posts a notifier; the window changes on the next pass of
 #     the event loop. So opening is two steps, the second on a timer.
-#   * Switching applies the workspace's own `object_mode`: going back to a
-#     Modeling workspace puts an Object-mode model into Edit mode. The mode
-#     the user had is recorded and put back.
+#   * Switching applies the workspace's own `object_mode`. Going back to the
+#     user's Modeling workspace put an Object-mode model into Edit mode. The
+#     mode the user had is recorded and put back.
 #   * `workspace.delete` deletes the *context* workspace, and a
-#     `temp_override(workspace=...)` does not make that ours -- it deletes
-#     whichever workspace is active. The workspace is removed with
-#     `batch_remove`, by reference, only once no window shows it.
+#     `temp_override(workspace=...)` does not make that ours -- it deleted the
+#     user's workspace. The workspace is removed with `batch_remove`, by
+#     reference, only once no window shows it.
 
 WORKSPACE_FILE = os.path.join(os.path.dirname(__file__), "data", "workspace.blend")
 WORKSPACE_NAME = "PaintR2"
@@ -5925,8 +6290,10 @@ def _finish_spawn():
     with context.temp_override(window=window, area=area, region=region):
         # Only the models being painted, from here until the session closes.
         # What was hidden is written onto the scene so `close` -- or a later
-        # session, if this one never gets to close -- can put it back.
+        # session, if this one never gets to close -- can put it back (D144).
         isolation.isolate(bpy.context)
+        from . import proxy
+        proxy.sync(bpy.context, force=True)
         # `sync_fade` is what puts the stage into the materials that need it,
         # so there is nothing to recompile ahead of it.
         isolation.sync_fade(bpy.context)
@@ -6120,6 +6487,7 @@ def _make_root():
     root.on_mask_remove = _remove_mask
     root.on_mask_invert = _invert_mask
     root.on_mask_toggle = _toggle_mask
+    root.on_mask_make_unique = _make_mask_unique
     root.on_mask_export = _export_mask
     root.on_mask_procedural = _set_procedural_mask
     root.on_procedural_add = _add_procedural
@@ -6150,13 +6518,23 @@ def _make_root():
     root.on_tool_change = _set_active_tool
     root.on_fill_prop = _set_fill_prop
     root.on_object_select = _select_object
+    root.on_object_paint_toggle = _toggle_model_paint
+    root.on_object_solo = _solo_model_paint
+    root.on_models_paint_all = _set_all_models_paint
     root.on_material_select = _select_material
     root.on_material_bake_toggle = _toggle_material_bake
     root.on_layer_copy = _copy_layers
-    root.on_layer_paste = _paste_layers
+    root.on_layer_paste = lambda: _paste_layers(False)
+    root.on_layer_paste_linked = lambda: _paste_layers(True)
+    root.on_layer_duplicate = lambda: _duplicate_layers(False)
+    root.on_layer_duplicate_linked = lambda: _duplicate_layers(True)
+    root.on_layer_unlink_masks = _unlink_masks
     root.on_symmetry_toggle = _set_symmetry
     root.on_symmetry_plane_toggle = _set_symmetry_planes
     root.on_wireframe_toggle = _set_wireframe
+    root.on_sample_viewport = _sample_viewport_pixel
+    root.on_clipboard_get = _get_clipboard
+    root.on_clipboard_set = _set_clipboard
     return root
 
 
@@ -6177,7 +6555,7 @@ def close(window_already_gone=False):
     _external_signature = None
     _hide_asked.clear()
     # The pixel history is not cleared here. Its steps are steps of Blender's
-    # own undo now, and Ctrl+Z after the window closes still walks
+    # own undo now (D182), and Ctrl+Z after the window closes still walks
     # back through them; only a new file ends them.
     # Nothing is left waiting for a timer that is about to have no window to
     # run in -- and the flush is inside `set_deferred`.
@@ -6212,6 +6590,11 @@ def close(window_already_gone=False):
         # gone, so it is given back either way. Leaving it borrowed would mean
         # a Blender whose wire colour silently stayed ours.
         release_wire_theme()
+
+        # Remove the live paint proxy before restoring isolated objects so
+        # hidden source models always return cleanly (D189).
+        from . import proxy
+        proxy.teardown(bpy.context)
 
         # And the scene comes back whole: everything the session hid is shown
         # again, and every fade alpha is put back. This runs whether or not

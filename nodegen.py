@@ -6,7 +6,7 @@ goes into a node group named `PaintR2 <material>`, which is rebuilt from
 scratch on every change. Nothing inside that group is meant to be edited by
 hand -- edits belong outside it, where they survive.
 
-The group carries **one output per channel**, all five always,
+The group carries **one output per channel**, all five always (09_PLAN S3),
 and the material is wired through a Principled BSDF:
 
     Base Color, Roughness, Metallic ---------------------> [Principled]
@@ -34,7 +34,7 @@ back over the untransformed one by the same factor everything else uses. So
 its mask still means "where" and its opacity still means "how much".
 
 Compositing rule, applied bottom to top, **once per channel**, with that
-channel's own blend mode and opacity:
+channel's own blend mode and opacity (09_PLAN S5):
 
     factor = layer_alpha * mask * opacity   (Base Color of a PAINT layer)
     factor = mask * opacity                 (everything else)
@@ -44,7 +44,7 @@ Normal is the exception to *how* it mixes: its two own modes, Detail and
 Combine, add the layer's detail onto the surface below (`_mix_normal`).
 
 `layer_alpha` exists only for Base Color, and only on a PAINT layer, because
-the brush only ever paints Base Color. Every other channel of every
+the brush only ever paints Base Color (D89). Every other channel of every
 layer is a flat value -- what makes it vary across the surface is the *mask*,
 and the mask is per layer, not per channel, so painting it cuts all of that
 layer's channels at once.
@@ -330,7 +330,7 @@ def _layer_channel_source(group, layer, channel, x, y, index=-1):
         FILL        any         -> flat value (Normal: a flat normal)
         PROCEDURAL  Base Color  -> the pattern, mixed between two colours
                     others      -> flat value, until P3 drives them with the
-                                   pattern
+                                   pattern (09_PLAN R1)
         CUSTOM      Base Color  -> the node group's one output; the other
                                    channels get it in P3
     """
@@ -354,7 +354,7 @@ def _layer_channel_source(group, layer, channel, x, y, index=-1):
     return None, None
 
 
-# --- channel images ---------------------------------
+# --- channel images (10_PLAN_CHANNEL_IMAGES) ---------------------------------
 
 _MAPPING_PREFIX = "PR2 mapping"
 _PROJECTED_PREFIX = "PR2 projected"
@@ -371,7 +371,7 @@ def _mapping_node_name(index):
 def _projected(group, layer, x, y, index):
     """The layer's projected texture coordinate, built once per layer.
 
-    Every image in the layer reads the same socket: a colour map and its
+    Every image in the layer reads the same socket (Q3): a colour map and its
     normal map stay registered with each other. Found again by name rather
     than cached, the way a flat value's node is -- the name says which layer.
 
@@ -443,7 +443,7 @@ def write_mapping(material, index, proj):
     """Put a layer's position, rotation and scale into the compiled tree.
 
     True when done. Dragging a projection value is three numbers on one node,
-    not a new tree -- the opacity argument again.
+    not a new tree -- the opacity argument again (D136).
     """
     if material is None:
         return False
@@ -465,7 +465,7 @@ def _image_source(group, layer, channel, x, y, index=-1):
         Base Color  the picture, its alpha carving the layer like a paint
                     layer's does
         Normal      the picture as a normal map, green flipped for DirectX
-        the rest    the picture times the slider
+        the rest    the picture times the slider (Q8)
     """
     from . import document as doc
 
@@ -505,14 +505,15 @@ def _image_source(group, layer, channel, x, y, index=-1):
 
 
 def _pattern_source(group, layer, channel, x, y, index=-1):
-    """A pattern layer's contribution to one channel.
+    """A pattern layer's contribution to one channel (09_PLAN S11, R1).
 
         Base Color  the pattern's colour -- a Custom group's one output, or
                     the factor mixed between the two swatches
         Normal      a Custom group's output, taken as a normal map; a built-in
                     pattern has no normal to give, so a flat one
         the rest    the pattern as a 0..1 factor, times the layer's slider:
-                    black is 0, white is the slider's value
+                    black is 0, white is the slider's value -- what putting a
+                    procedural into a channel slot does in Substance
     """
     from . import document as doc
     from . import procedural
@@ -563,6 +564,38 @@ def _multiply(group, first, second, x, y, label=""):
     return node.outputs[0]
 
 
+def _packed_mask_socket(group, pack_image, channel, uv_offset, x, y):
+    """Return one channel socket from a shared RGBA mask pack image."""
+    entry = _pack_nodes.get(pack_image.name)
+    if entry is None:
+        tex = group.nodes.new('ShaderNodeTexImage')
+        tex.image = pack_image
+        tex.label = f"Mask Pack {pack_image.name}"
+        tex.location = (x - 420.0, y - 500.0)
+        if uv_offset is not None:
+            tex.extension = 'CLIP'
+            coords = group.nodes.new('ShaderNodeTexCoord')
+            coords.location = (x - 940.0, y - 500.0)
+            shift = group.nodes.new('ShaderNodeVectorMath')
+            shift.operation = 'SUBTRACT'
+            shift.location = (x - 700.0, y - 500.0)
+            shift.inputs[1].default_value = (uv_offset[0], uv_offset[1], 0.0)
+            group.links.new(coords.outputs["UV"], shift.inputs[0])
+            group.links.new(shift.outputs["Vector"], tex.inputs["Vector"])
+        entry = [tex, None]
+        _pack_nodes[pack_image.name] = entry
+
+    tex, sep = entry
+    if channel == 3:
+        return tex.outputs["Alpha"]
+    if sep is None:
+        sep = group.nodes.new('ShaderNodeSeparateColor')
+        sep.location = (tex.location.x + 260.0, tex.location.y)
+        group.links.new(tex.outputs["Color"], sep.inputs["Color"])
+        entry[1] = sep
+    return sep.outputs[channel]
+
+
 def _mask_socket(group, layer, cache, key, x, y):
     """The layer's mask as a 0..1 socket, or None. Built once per layer.
 
@@ -577,13 +610,20 @@ def _mask_socket(group, layer, cache, key, x, y):
     factors = []
     if layer.mask_enabled:
         if layer.mask_image is not None:
-            mask = group.nodes.new('ShaderNodeTexImage')
-            mask.image = layer.mask_image
-            mask.label = f"{layer.name} mask"
-            mask.location = (x, y - 340.0)
-            # A greyscale image feeding a Value socket: Blender averages the
-            # RGB, which is exactly what a mask wants.
-            factors.append(mask.outputs["Color"])
+            packed = _pack_plan.get(layer.mask_image.name)
+            if packed is not None:
+                pack_image, channel, uv_offset = packed
+                factors.append(
+                    _packed_mask_socket(group, pack_image, channel, uv_offset, x, y)
+                )
+            else:
+                mask = group.nodes.new('ShaderNodeTexImage')
+                mask.image = layer.mask_image
+                mask.label = f"{layer.name} mask"
+                mask.location = (x, y - 340.0)
+                # A greyscale image feeding a Value socket: Blender averages the
+                # RGB, which is exactly what a mask wants.
+                factors.append(mask.outputs["Color"])
 
         # A procedural mask is the pattern's own 0..1 factor -- no colours
         # involved. Both kinds of mask may be on at once; they multiply, so a
@@ -648,13 +688,15 @@ _OPACITY_PREFIX = "PR2 opacity"
 _FLAT_PREFIX = "PR2 flat"
 
 # {node group name: {(layer index, channel): [node names]}}. Rebuilt by every
-# compile. Per channel because opacity is: dragging Roughness's
+# compile. Per channel because opacity is (09_PLAN S5): dragging Roughness's
 # must not move Base Color's.
 _opacity_bindings = {}
 
 # Filled during a compile and swapped into the map above at the end of it.
 _binding_nodes = None
 _binding_broken = None
+_pack_plan = {}
+_pack_nodes = {}
 
 
 def _opacity_node_name(index, channel):
@@ -949,7 +991,7 @@ def _clamp(group, channel, value_socket, x, y):
 # only where two of them meet. Both formulas were checked against a numpy
 # reference to four decimals, and both leave a flat normal on either side
 # exactly alone -- which is what makes an untouched Normal channel harmless
-#.
+# (05_BLENDER_52_NOTES, P1 measurements).
 
 
 def _vector_math(group, operation, x, y, *inputs):
@@ -983,7 +1025,7 @@ def _encode_normal(group, vector, x, y):
 
 def _reoriented(group, base, detail, x, y):
     """Reoriented normal mapping (Barré-Brisebois & Hill): `detail` turned to
-    follow `base`'s surface. The Detail blend mode."""
+    follow `base`'s surface. Substance's Normal Map Detail."""
     t = _vector_math(group, 'ADD', x, y, base, (0.0, 0.0, 1.0)).outputs[0]
     u = _vector_math(
         group, 'MULTIPLY', x, y - 140.0, detail, (-1.0, -1.0, 1.0)
@@ -1013,8 +1055,8 @@ def _reoriented(group, base, detail, x, y):
 
 
 def _whiteout(group, base, detail, x, y):
-    """Whiteout blending: (xy + xy, z * z), normalised. The Combine blend
-    mode."""
+    """Whiteout blending: (xy + xy, z * z), normalised. Substance's Normal Map
+    Combine."""
     added = _vector_math(group, 'ADD', x, y, base, detail).outputs[0]
     product = _vector_math(group, 'MULTIPLY', x, y - 140.0, base, detail).outputs[0]
 
@@ -1065,10 +1107,11 @@ def _mix_normal(group, blend_mode, factor, below_socket, layer_socket, x, y):
 def _backdrop(group, channel, x, y, material=None):
     """What a channel reads where no layer contributes.
 
-    Normal's is the model's own baked normal when there is one:
+    Normal's is the model's own baked normal when there is one (09_PLAN S8):
     the bottom of the stack, so every layer's detail lands on the high-poly's
     shape, and a layer on Normal (copy) can still flatten it where its mask
-    says. Putting it at the bottom is what lets one blend mode do both jobs.
+    says (R6). Substance keeps the baked normal outside the stack instead;
+    putting it at the bottom is what lets one blend mode do both jobs.
     """
     from . import document as doc
 
@@ -1226,13 +1269,14 @@ def _band_y(channel):
 
 def compile_group(group, document):
     """Rebuild `group`'s contents from `document`. Returns the layer count."""
-    global _binding_nodes, _binding_broken
+    global _binding_nodes, _binding_broken, _pack_plan, _pack_nodes
 
     # Collected while the tree is built, then swapped in as the map a later
     # opacity write reads. Module state rather than a threaded argument: a
     # compile never runs inside another one, and the alternative is an extra
     # parameter on every function between here and `_layer_factor`.
     _binding_nodes, _binding_broken = {}, set()
+    _pack_plan, _pack_nodes = {}, {}
     try:
         return _compile_group(group, document)
     finally:
@@ -1241,9 +1285,13 @@ def compile_group(group, document):
             if key not in _binding_broken
         }
         _binding_nodes = _binding_broken = None
+        _pack_plan = {}
+        _pack_nodes = {}
 
 
 def _compile_group(group, document):
+    global _pack_plan, _pack_nodes
+
     group.nodes.clear()
 
     output_node = group.nodes.new('NodeGroupOutput')
@@ -1253,10 +1301,19 @@ def _compile_group(group, document):
     reach = _COLUMN_WIDTH
 
     from . import document as doc
+    from . import maskpack
 
     # Solo Mask replaces the stack rather than filtering it: what is wanted
     # is the mask itself, as grey, not the layer the mask is cutting.
     solo_mode, solo_index = document.solo_target()
+
+    # Built after `group.nodes.clear()` so any pack images that are no longer
+    # referenced have `users == 0` and can be purged by `plan_for`.
+    _pack_plan = (
+        maskpack.plan_for(document, document.id_data)
+        if solo_mode != 'MASK' else {}
+    )
+    _pack_nodes = {}
     # Whichever channel is actually being looked at first -- Base Color in
     # every ordinary document, but a material that does not carry it must
     # still be able to show a mask.
@@ -1401,7 +1458,7 @@ def _surface_output(tree):
 # Not "with the factor set to one" -- with the nodes absent. A stage that is
 # there and inert is still a difference between the model being painted and
 # the same model with the option off, and the first version of this had one
-# that showed.
+# that showed (D147a).
 _faded_materials = set()
 
 
@@ -1455,7 +1512,7 @@ def _fade_is_on(material):
 def _wire_fade(tree, surface):
     """Put the fade stage between `surface` and the output. Returns the socket.
 
-    The model is **darkened, not made see-through**. Transparency was
+    The model is **darkened, not made see-through** (D147b). Transparency was
     the first answer and it was the wrong one three separate ways: a material
     carrying a Transparent BSDF is drawn down a different path even at alpha
     1.0, blended transparency does not write depth, and a see-through model
@@ -1590,7 +1647,7 @@ def ensure_material_wiring(material, group):
 
 
 # How far a height of 1.0 lifts the surface, in world units -- the Bump
-# node's Distance. A fixed number, deliberately: no
+# node's Distance. A fixed number, deliberately (09_PLAN S10, R3): no
 # multiplier to set. Measured on a 2 m plane, a soft step to 0.3 tilts the
 # normal 5.5 degrees at this value -- visible without turning every brush edge
 # into a cliff. Being a world unit, it reads stronger on a small model and
@@ -1601,7 +1658,7 @@ HEIGHT_DISTANCE = 0.02
 def _wire_surface_detail(tree, group_node, bsdf):
     """Normal -> Normal Map -> Bump, Height -> Bump, Bump -> Principled.
 
-    The same chain always: every material carries both channels,
+    The same chain always (09_PLAN S3): every material carries both channels,
     and an untouched pair is a flat normal and a height of 0, which bend
     nothing. Normal goes *under* the bump rather than competing with it for
     Principled's one socket, so a height painted over a normal map adds to it.
@@ -1756,7 +1813,7 @@ def compile_material(material):
 # request is coalesced onto the next timer tick. Only the hooks: an operator
 # fires once per click and has always been affordable.
 #
-# Two things came out of measuring that again. One: the interval cannot
+# Two things came out of measuring that again (D136). One: the interval cannot
 # be a constant. At ten layers 1/30 s was fine -- 2 ms of work per 33 ms -- and
 # at fifty it was hopeless, because 34 ms of work does not fit in 33 ms and the
 # requests arrived faster than they could be served. `debounce_interval()`

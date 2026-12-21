@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """RNA data model. This is the part that *is* saved into the .blend.
 
-Only the persistent side of PaintR2 belongs here, and only the scene-level
-half of it: the interface geometry that should survive closing the window, and
-the settings the sidebar and the bake/export paths read -- fill, display,
-mesh maps, high-poly, ambient occlusion, curvature.
+Only the persistent side of PaintR2 belongs here: paint documents, layers,
+channels and the interface state that should survive closing the window. The
+live window itself is runtime-only and lives in session.py.
 
-The layer stack itself is not here. A document hangs off its material
-(`material.paintr2`) and lives in document.py; the live window is runtime-only
-and lives in session.py.
+The layer/channel model is not implemented yet (see docs/03_ROADMAP.md); this
+module currently carries only the interface state, so that reopening the
+window restores the layout the user left behind.
 """
 
 import math
@@ -62,10 +61,26 @@ class PR2_UIState(PropertyGroup):
         default=True,
     )
 
+    # Heights of the Models and Materials lists inside the Objects / Materials
+    # panel, in unscaled pixels. Dragged by the user from each list's bottom
+    # edge so neither list grows or shrinks when switching models (D177/D188).
+    models_height: IntProperty(
+        name="Models Height",
+        default=66,
+        min=22,
+        max=800,
+    )
+    materials_height: IntProperty(
+        name="Materials Height",
+        default=66,
+        min=22,
+        max=800,
+    )
+
     # The brush properties, between the viewport and the layer stack. The
     # strip's popovers are shortcuts -- open, change one thing, close; this is
     # the other way of working, left open beside the layers while painting.
-    # Same rows either way, so the two can never disagree.
+    # Same rows either way (D154), so the two can never disagree.
     brush_panel_width: IntProperty(
         name="Brush Panel Width",
         # Wider than the Display panel: its rows are Blender's own brush
@@ -110,7 +125,7 @@ class PR2_FillSettings(PropertyGroup):
 
     Deliberately not a colour: the fill paints with the *brush's* colour, so
     switching between the brush and a fill tool never loses what you picked
-    and Blender's X shortcut still swaps both.
+    and Blender's X shortcut still swaps both. See D69.
     """
 
     strength: FloatProperty(
@@ -293,7 +308,7 @@ class PR2_HiddenObject(PropertyGroup):
 
     Kept on the scene rather than in session memory because the record is the
     only way back: an add-on that hid half a file and then crashed has to
-    leave something behind that can put it right. A name rather than a
+    leave something behind that can put it right (D144). A name rather than a
     pointer -- a pointer would keep a deleted object alive.
     """
 
@@ -396,7 +411,7 @@ class PR2_DisplaySettings(PropertyGroup):
     # --- what the rest of the set looks like ----------------------------------
     # With several models in the set, the one being worked on has to be
     # findable at a glance. Darkening the others is one shader stage driven
-    # by `object.color`'s alpha, and it costs nothing when it is off:
+    # by `object.color`'s alpha, and it costs nothing when it is off (D147):
     # nodegen leaves the nodes out of the material entirely rather than
     # building them and setting the factor to one.
 
@@ -421,7 +436,7 @@ class PR2_DisplaySettings(PropertyGroup):
     )
 
     # The stronger answer to the same question: the other models are not
-    # drawn at all. Plain viewport hiding, recorded with the isolation
+    # drawn at all. Plain viewport hiding, recorded with the isolation (D144)
     # so closing the window or a crash cannot leave a model invisible.
     solo_active: BoolProperty(
         name="Show Selected Only",
@@ -438,6 +453,23 @@ class PR2_DisplaySettings(PropertyGroup):
     saved_shading: StringProperty(name="Saved Shading", default="")
 
 
+class PR2_ObjectProps(PropertyGroup):
+    """Per-model PaintR2 state stored on the object itself."""
+
+    bake_enabled: BoolProperty(
+        name="Bake",
+        description="Include this model when baking mesh maps. Unticked "
+        "models keep the maps they have",
+        default=True,
+    )
+    paint_enabled: BoolProperty(
+        name="Paint",
+        description="Include this model when painting the active material. "
+        "Unticked models cannot be painted",
+        default=True,
+    )
+
+
 class PR2_SceneProps(PropertyGroup):
     """Root of everything PaintR2 stores in a .blend, hung off Scene."""
 
@@ -449,6 +481,22 @@ class PR2_SceneProps(PropertyGroup):
     # window can put them back -- and so a session that ended without closing
     # still can. See isolation.py.
     hidden_objects: CollectionProperty(type=PR2_HiddenObject)
+
+    # Objects temporarily hidden while the merged paint proxy stands in for
+    # them, so close, bake, save and crash recovery always restore them (D189).
+    proxy_hidden_objects: CollectionProperty(type=PR2_HiddenObject)
+
+    # Material whose layer stack is currently being painted (D189).
+    active_material: StringProperty(
+        name="Active Material",
+        description="Material whose layer stack is currently being painted",
+        default="",
+    )
+
+    # World-origin mirror flags persisted across proxy rebuilds (D189).
+    mirror_x: BoolProperty(name="Mirror X", default=False, options={'HIDDEN'})
+    mirror_y: BoolProperty(name="Mirror Y", default=False, options={'HIDDEN'})
+    mirror_z: BoolProperty(name="Mirror Z", default=False, options={'HIDDEN'})
 
     # Which tool the left-hand row has selected. Changing it swaps the whole
     # settings strip above the viewport and decides what a click in the
@@ -473,7 +521,7 @@ class PR2_SceneProps(PropertyGroup):
         default=False,
     )
 
-    # Goes up with every pixel edit history.py makes an undo step of.
+    # Goes up with every pixel edit history.py makes an undo step of (D182).
     # It lives on the scene because the scene is in Blender's memfile undo:
     # stepping back past one of those edits brings the number from before it
     # back, and that is how the undo handler tells which edits were undone.
@@ -487,7 +535,7 @@ class PR2_SceneProps(PropertyGroup):
     # Whether PaintR2 has applied its one-time projection paint defaults to
     # this scene (disabling Blender's 80-degree Normal Falloff cutoff). Kept
     # on the scene so both new and existing files get the fix once, while any
-    # later user edit to Normal Falloff is respected.
+    # later user edit to Normal Falloff is respected (D184).
     paint_defaults_applied: BoolProperty(
         name="Paint Defaults Applied",
         description="Internal: one-time Texture Paint defaults have been applied",
@@ -497,7 +545,7 @@ class PR2_SceneProps(PropertyGroup):
 
     # Where the window was when PaintR2 took it over. Also on the session, but
     # a file saved mid-session opens on the PaintR2 workspace with no session
-    # behind it, and this is how it finds its way back.
+    # behind it, and this is how it finds its way back (D166).
     return_workspace: StringProperty(
         name="Return Workspace",
         description="The workspace PaintR2 was opened from",
@@ -553,7 +601,7 @@ class PR2_SceneProps(PropertyGroup):
     )
 
     # Set once the models an older file kept in `Paint` have been given the
-    # marker, so the marker being removed later is not undone.
+    # marker, so the marker being removed later is not undone (D185).
     paint_set_migrated: BoolProperty(
         name="Paint Set Migrated",
         description="Internal: models in the Paint collection have been marked",
@@ -603,7 +651,7 @@ class PR2_SceneProps(PropertyGroup):
         default="//textures/",
     )
 
-    # One tick per channel: which files an export writes is the
+    # One tick per channel (09_PLAN R7): which files an export writes is the
     # user's choice, not something read off which channels are used. Scene
     # properties, so the choice is still there next time; all on at first.
     export_base_color: BoolProperty(
@@ -628,7 +676,7 @@ class PR2_SceneProps(PropertyGroup):
         "above a bump",
     )
 
-    # Only the green channel differs.
+    # Only the green channel differs (09_PLAN §2).
     export_normal_format: EnumProperty(
         name="Normal Format",
         items=(
@@ -638,9 +686,41 @@ class PR2_SceneProps(PropertyGroup):
         default='OPENGL',
     )
 
+    export_use_affix: BoolProperty(
+        name="Prefix / Suffix",
+        description="Add a prefix or suffix to every exported texture filename",
+        default=False,
+    )
+    export_affix_mode: EnumProperty(
+        name="Position",
+        description="Whether the text goes at the start or the end of the filename",
+        items=(
+            ('PREFIX', "Prefix", "Add text to the beginning of each filename"),
+            ('SUFFIX', "Suffix",
+             "Add text to the end of each filename, before any UDIM tile number"),
+        ),
+        default='PREFIX',
+    )
+    export_affix_text: StringProperty(
+        name="Text",
+        description="Prefix or suffix text added to every exported texture filename",
+        default="",
+    )
+
+    def export_affix(self):
+        """`(prefix, suffix)` for exported filenames, or `(\"\", \"\")` when off."""
+        if not self.export_use_affix:
+            return "", ""
+        text = self.export_affix_text.strip()
+        if not text:
+            return "", ""
+        if self.export_affix_mode == 'SUFFIX':
+            return "", text
+        return text, ""
+
     def export_channels(self, document):
         """The channels to write for `document`, in CHANNELS order: the ticked
-        ones, whether or not a layer uses them."""
+        ones, whether or not a layer uses them (R7)."""
         return [
             c for c in document.active_channels()
             if getattr(self, "export_" + c.lower(), False)
@@ -687,21 +767,8 @@ class PR2_SceneProps(PropertyGroup):
         default='AUTO',
     )
 
-    # Two separate questions, and they were one hidden answer each before:
-    # which models get maps, and which models a map can see.
-    bake_models: EnumProperty(
-        name="Bake",
-        description="Which models get mesh maps",
-        items=(
-            ('ALL', "All Models",
-             "Every model in the paint set, one after another"),
-            ('ACTIVE', "Active Model",
-             "Only the model being worked on. The others keep the maps they "
-             "have"),
-        ),
-        default='ALL',
-    )
-
+    # Which models a map can see when tracing AO / Bent Normal (D159). Which
+    # models *get* maps is per-object (`Object.paintr2.bake_enabled`).
     bake_occluders: EnumProperty(
         name="Occlusion",
         description="What may shadow a model's Ambient Occlusion and Bent "
@@ -722,11 +789,9 @@ class PR2_SceneProps(PropertyGroup):
 
     mesh_map_samples: IntProperty(
         name="Samples",
-        description="Rays per texel for AO and Thickness, and the only thing "
-        "that decides how grainy they come out. Position, Normal, Height and "
-        "Curvature are exact and finish at any number. Cheap to raise: a bake "
-        "costs about 0.8 s before it traces anything, so 512 samples takes "
-        "almost exactly as long as 16",
+        description="Rays per texel for AO, Thickness, and external 3D "
+        "Curvature, deciding how clean they come out. Position, Normal and "
+        "Height are exact and finish at any number. Cheap to raise on GPU",
         default=64, min=1, soft_max=1024, max=4096,
     )
 
@@ -751,9 +816,9 @@ class PR2_SceneProps(PropertyGroup):
 
     use_highpoly_bake: BoolProperty(
         name="Highpoly Bake",
-        description="Read every mesh map off a matching high-poly model "
-        "instead of off the model itself. The pairing is by name and "
-        "collection - see the Highpoly Bake panel",
+        description="Read mesh maps off a matching high-poly in Paint_high "
+        "when one exists; models without a high-poly bake normally (Normal "
+        "and Height are skipped for them)",
         default=False,
     )
 
@@ -926,20 +991,20 @@ class PR2_SceneProps(PropertyGroup):
 
     curvature_smooth: IntProperty(
         name="Curvature Smoothing",
-        description="How many times the per-vertex curvature is averaged with "
-        "every neighbour, creases included. This is a blur, not a clean-up - "
-        "for noise without losing creases raise Curvature Iterations instead. "
-        "Drop it to zero to keep the field exactly as measured",
-        default=1, min=0, max=4,
+        description="Iterative smoothing passes over the curvature map "
+        "(seam-aware Gaussian blur in the external baker, neighbour averaging "
+        "on the mesh in Cycles). Blurs creases along with ripples - for noise "
+        "without losing creases raise Curvature Iterations instead. Drop it "
+        "to zero to keep the field unblurred",
+        default=1, min=0, soft_max=16, max=32,
     )
 
     curvature_iterations: IntProperty(
         name="Curvature Iterations",
         description="Edge-preserving clean-up passes over the curvature "
-        "field, on the mesh. Each vertex is averaged only with the "
-        "neighbours that agree with it, so tessellation noise flattens and "
-        "creases survive. Costs milliseconds - it does not re-bake anything. "
-        "This affects Curvature only; AO and Thickness noise is Samples",
+        "field (seam-aware bilateral passes in the external baker, mesh-level "
+        "passes in Cycles). Averages only with neighbours that agree, so "
+        "polygon ripples flatten and creases survive",
         default=1, min=0, soft_max=16, max=64,
     )
 
@@ -958,6 +1023,7 @@ CLASSES = (
     PR2_FillSettings,
     PR2_HiddenObject,
     PR2_DisplaySettings,
+    PR2_ObjectProps,
     PR2_SceneProps,
 )
 
@@ -970,9 +1036,15 @@ def register():
         type=PR2_SceneProps,
         name="PaintR2",
     )
+    bpy.types.Object.paintr2 = PointerProperty(
+        type=PR2_ObjectProps,
+        name="PaintR2",
+    )
 
 
 def unregister():
+    if hasattr(bpy.types.Object, "paintr2"):
+        del bpy.types.Object.paintr2
     if hasattr(bpy.types.Scene, "paintr2"):
         del bpy.types.Scene.paintr2
 

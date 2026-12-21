@@ -33,7 +33,7 @@ A cage-less high-poly bake stands on two numbers, `cage_extrusion` and
 `max_ray_distance`, and there is no value that is right for every model.
 `measure_cage` measures the two surfaces instead of guessing at them.
 
-On a UDIM material every map is a UDIM image with the material's tiles.
+On a UDIM material (D181) every map is a UDIM image with the material's tiles.
 Cycles bakes into all of them in one call; everything numpy does afterwards --
 blanking, filling, Position's remap, Height's arithmetic, laying several
 models into one map -- runs tile by tile through `udim.read` / `udim.write`.
@@ -56,7 +56,7 @@ own tessellation. `curvature_iterations` cleans that on the mesh, before the
 single bake that carries it to the texture. See `_refine`.
 
 Two things here were measured rather than assumed, and both would have been
-silent failures:
+silent failures (see 05_BLENDER_52_NOTES):
 
 * **Thickness needs a ray distance.** On a closed mesh with Blender's default
   distance of 10, every inward ray hits and the map comes out uniformly
@@ -190,6 +190,7 @@ class BakeOptions:
     def __init__(self, extrusion=0.05, ray_distance=0.0, samples=16,
                  margin_type='ADJACENT_FACES', flip_green=False,
                  height_range=0.05, curvature_iterations=1,
+                 curvature_smooth=1,
                  ao_distance=1.0, ao_distance_relative=True,
                  ao_min_distance=0.0, ao_spread=180.0,
                  ao_distribution='COSINE', ao_attenuation='NONE',
@@ -202,7 +203,8 @@ class BakeOptions:
         self.margin_type = margin_type
         self.flip_green = bool(flip_green)
         self.height_range = max(1e-6, float(height_range))
-        self.curvature_iterations = max(1, int(curvature_iterations))
+        self.curvature_iterations = max(0, int(curvature_iterations))
+        self.curvature_smooth = max(0, int(curvature_smooth))
 
         # Ambient occlusion. Only the external baker reads these; the Cycles
         # path has an `object.bake` operator with its own two knobs and no way
@@ -246,6 +248,7 @@ class BakeOptions:
             flip_green=props.normal_flip_green,
             height_range=props.height_range,
             curvature_iterations=props.curvature_iterations,
+            curvature_smooth=props.curvature_smooth,
             ao_distance=props.ao_distance,
             ao_distance_relative=props.ao_distance_relative,
             ao_min_distance=props.ao_min_distance,
@@ -1003,6 +1006,7 @@ def _bake_into(obj, image, bake_type, margin, ao_distance=None, attribute=None,
             extra.setdefault("max_ray_distance", options.ray_distance)
         else:
             obj.select_set(True)
+            extra.setdefault("use_selected_to_active", False)
         context.view_layer.objects.active = obj
 
         dilate.blank(image)
@@ -1247,7 +1251,7 @@ def _bake_height(obj, image, margin, high, options):
     positive where the high-poly stands proud, negative where it is cut in.
 
     Written with 0.5 as flat, the same convention the Height *channel* uses
-    and the one every engine reads. `height_range` is the distance that
+    (D96) and the one every engine reads. `height_range` is the distance that
     reaches 0 and 1; anything further is clamped, and the map says so by
     going flat white or flat black rather than by wrapping around.
 
@@ -1376,7 +1380,7 @@ def bake_material(material, parts, identifiers, size=1024, margin=8, smooth=1,
                   options=None):
     """Bake the named maps of `material`. Returns a MapResult.
 
-    **One map per material, not per model**. Every model in `parts`
+    **One map per material, not per model** (D160). Every model in `parts`
     shares the material, so they share its texture -- each is baked in turn,
     only its faces of this material, and what each one wrote is laid into
     the same image. Filling past the islands happens once, at the end, over
@@ -1501,7 +1505,7 @@ def _bake_one(identifier, obj, image, margin, reach, smooth, high, options):
 
 def _owner(target):
     """The material whose maps `target` means: a material is itself, a model
-    is its active material -- the texture set being painted."""
+    is its active material -- the texture set being painted (D145)."""
     if isinstance(target, bpy.types.Object):
         return target.active_material
     return target
@@ -1522,7 +1526,7 @@ def stored(target, identifier):
 
 class PR2_MeshMaps(bpy.types.PropertyGroup):
     """Where a material keeps the maps baked for it -- one set per texture
-    set, however many models share it.
+    set, however many models share it (D160).
 
     Pointers, so the images are the .blend's to keep and `storage` writes them
     beside it like any other painted data.

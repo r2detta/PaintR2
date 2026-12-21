@@ -15,17 +15,10 @@ from .. import procedural
 
 
 def active_material(context):
-    """The material the layer panel is currently pointed at.
+    """The material the layer panel is currently pointed at (D189)."""
+    from .. import paint
 
-    Blender's own two answers, unchanged: the active object, and that
-    object's active material slot. The Objects/Materials panel writes exactly
-    those two, so pointing it somewhere else is what moves every operator in
-    this file with it.
-    """
-    obj = context.active_object
-    if obj is None:
-        return None
-    return obj.active_material
+    return paint.active_material(context)
 
 
 def _document(context):
@@ -341,7 +334,7 @@ class PAINTR2_OT_effect_add(bpy.types.Operator):
             return {'CANCELLED'}
 
         if len(document.selected_indices()) > 1:
-            # Which of the five would it go on? An ambiguous edit is not
+            # Which of the five would it go on? D80: an ambiguous edit is not
             # made at all.
             self.report({'WARNING'}, "Select one layer")
             return {'CANCELLED'}
@@ -389,8 +382,8 @@ class PAINTR2_OT_effect_add(bpy.types.Operator):
             image, _made = prepare.image_for(
                 material,
                 prepare.unique_image_name(
-                    f"{material.name}_{layer.name}"
-                    f"_{'mask' if on_mask else 'color'}_paint"
+                    f"{material.name}_{layer.name}",
+                    suffix="_mask_paint" if on_mask else "_color_paint",
                 ),
                 int(context.scene.paintr2.image_resolution),
                 (0.0, 0.0, 0.0, 0.0),
@@ -641,11 +634,17 @@ class PAINTR2_OT_layer_copy(bpy.types.Operator):
 
 
 class PAINTR2_OT_layer_paste(bpy.types.Operator):
-    """Paste the copied layers into this material as independent copies"""
+    """Paste the copied layers into this material"""
 
     bl_idname = "paintr2.layer_paste"
     bl_label = "Paste Layers"
     bl_options = {'REGISTER', 'UNDO'}
+
+    linked: bpy.props.BoolProperty(
+        name="Linked",
+        description="Share masks and external channel textures with the source layers",
+        default=False,
+    )
 
     @classmethod
     def poll(cls, context):
@@ -659,7 +658,9 @@ class PAINTR2_OT_layer_paste(bpy.types.Operator):
         material = active_material(context)
         document = material.paintr2
 
-        pasted = clipboard.paste_layers(document, unique_name=_unique_layer_name)
+        pasted = clipboard.paste_layers(
+            document, unique_name=_unique_layer_name, linked=self.linked
+        )
         if not pasted:
             self.report({'WARNING'}, "Nothing on the clipboard")
             return {'CANCELLED'}
@@ -669,10 +670,182 @@ class PAINTR2_OT_layer_paste(bpy.types.Operator):
         from .. import paint
 
         paint.sync_canvas(context)
+        verb = "linked-pasted" if self.linked else "pasted"
         self.report(
             {'INFO'},
-            f"{len(pasted)} layer(s) pasted into {material.name}",
+            f"{len(pasted)} layer(s) {verb} into {material.name}",
         )
+        return {'FINISHED'}
+
+
+class PAINTR2_OT_layer_duplicate(bpy.types.Operator):
+    """Duplicate the selected layers without modifying the clipboard"""
+
+    bl_idname = "paintr2.layer_duplicate"
+    bl_label = "Duplicate Layers"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    linked: bpy.props.BoolProperty(
+        name="Linked",
+        description="Share masks and external channel textures with the source layers",
+        default=False,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        document = _document(context)
+        return document is not None and len(document.layers) > 0
+
+    def execute(self, context):
+        from .. import clipboard
+
+        material = active_material(context)
+        document = material.paintr2
+        indices = document.selected_indices() or [document.active_index]
+
+        made = clipboard.duplicate_layers(
+            document, indices, linked=self.linked, unique_name=_unique_layer_name
+        )
+        if not made:
+            self.report({'WARNING'}, "Nothing to duplicate")
+            return {'CANCELLED'}
+
+        nodegen.compile_material(material)
+
+        from .. import paint
+
+        paint.sync_canvas(context)
+        verb = "Linked-duplicated" if self.linked else "Duplicated"
+        self.report({'INFO'}, f"{verb} {len(made)} layer(s)")
+        return {'FINISHED'}
+
+
+class PAINTR2_OT_layer_unlink_masks(bpy.types.Operator):
+    """Give shared masks in the selected layers/groups their own independent copies"""
+
+    bl_idname = "paintr2.layer_unlink_masks"
+    bl_label = "Unlink Masks"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        document = _document(context)
+        return document is not None and len(document.layers) > 0
+
+    def execute(self, context):
+        from .. import clipboard, paint, storage
+
+        material = active_material(context)
+        document = material.paintr2
+        blocks = document.top_blocks(document.selected_indices() or [document.active_index])
+        target_indices = sorted({
+            idx for block in blocks for idx in document.subtree(block)
+        })
+        if not target_indices:
+            return {'CANCELLED'}
+
+        target_ptrs = {document.layers[i].as_pointer() for i in target_indices}
+        outside_imgs = set()
+        for other_mat in bpy.data.materials:
+            other_doc = getattr(other_mat, "paintr2", None)
+            if other_doc is None:
+                continue
+            for other in other_doc.layers:
+                if other.as_pointer() in target_ptrs:
+                    continue
+                if other.image is not None:
+                    outside_imgs.add(other.image.as_pointer())
+                if other.mask_image is not None:
+                    outside_imgs.add(other.mask_image.as_pointer())
+                for stack in (other.effects, other.mask_effects):
+                    for effect in stack:
+                        if effect.effect_type == 'PAINT' and effect.image is not None:
+                            outside_imgs.add(effect.image.as_pointer())
+
+        copies = clipboard._ImageCopies(adopt=False, linked=False)
+        clone_owners = {}
+        modified = []
+        unlinked_count = 0
+
+        # First pass: detach from any layer outside the selected subtrees,
+        # preserving sharing that exists *within* the selection.
+        for idx in target_indices:
+            layer = document.layers[idx]
+            changed = False
+            if layer.mask_image is not None and layer.mask_image.as_pointer() in outside_imgs:
+                clone = copies(layer.mask_image)
+                clone_owners.setdefault(clone.as_pointer(), (layer.name, "_mask"))
+                layer.mask_image = clone
+                changed = True
+                unlinked_count += 1
+            for effect in layer.mask_effects:
+                if (effect.effect_type == 'PAINT'
+                        and effect.image is not None
+                        and effect.image.as_pointer() in outside_imgs):
+                    clone = copies(effect.image)
+                    clone_owners.setdefault(clone.as_pointer(), (layer.name, "_mask_paint"))
+                    effect.image = clone
+                    changed = True
+                    unlinked_count += 1
+            if changed:
+                modified.append(layer)
+
+        # Second pass: if nothing was shared externally, break masks shared
+        # *between* layers inside the selection itself.
+        extra_clones = []
+        if unlinked_count == 0:
+            seen_internal = set()
+            for idx in target_indices:
+                layer = document.layers[idx]
+                changed = False
+                if layer.mask_image is not None:
+                    ptr = layer.mask_image.as_pointer()
+                    if ptr in seen_internal:
+                        clone = clipboard.duplicate_image(layer.mask_image, adopt=False)
+                        extra_clones.append(clone)
+                        layer.mask_image = clone
+                        changed = True
+                        unlinked_count += 1
+                    else:
+                        seen_internal.add(ptr)
+                for effect in layer.mask_effects:
+                    if effect.effect_type == 'PAINT' and effect.image is not None:
+                        ptr = effect.image.as_pointer()
+                        if ptr in seen_internal:
+                            clone = clipboard.duplicate_image(effect.image, adopt=False)
+                            extra_clones.append(clone)
+                            effect.image = clone
+                            changed = True
+                            unlinked_count += 1
+                        else:
+                            seen_internal.add(ptr)
+                if changed:
+                    modified.append(layer)
+
+        if unlinked_count == 0:
+            return {'CANCELLED'}
+
+        for layer in modified:
+            prepare.sync_layer_names(material, layer)
+
+        # If a freshly unlinked clone is shared by 2+ children inside the
+        # selected group, `sync_layer_names` left it with `_copy`. Give it a
+        # clean unique name before storage adopts it on disk.
+        for clone in copies._made.values():
+            if clone.name.endswith("_copy"):
+                owner = clone_owners.get(clone.as_pointer())
+                if owner is not None:
+                    owner_name, suffix = owner
+                    clone.name = prepare.unique_image_name(
+                        f"{material.name}_{owner_name}", skip=clone, suffix=suffix
+                    )
+
+        for clone in (*copies._made.values(), *extra_clones):
+            storage.adopt_new_image(clone)
+
+        nodegen.compile_material(material)
+        paint.sync_canvas(context)
+        self.report({'INFO'}, f"Unlinked {unlinked_count} mask reference(s)")
         return {'FINISHED'}
 
 
@@ -943,14 +1116,15 @@ class PAINTR2_OT_layer_rename(bpy.types.Operator):
         if not wanted:
             return {'CANCELLED'}
 
+        material = active_material(context)
         layer = document.layers[self.index]
         unique = _unique_layer_name(document, wanted, skip=self.index)
-        if layer.name == unique:
+        name_changed = layer.name != unique
+        if name_changed:
+            layer.name = unique
+        synced = prepare.sync_layer_names(material, layer)
+        if not name_changed and not synced:
             return {'CANCELLED'}
-
-        # Names are labels only -- nothing in the compiler looks them up -- so
-        # there is nothing to rebuild here.
-        layer.name = unique
         return {'FINISHED'}
 
 
@@ -988,6 +1162,8 @@ CLASSES = (
     PAINTR2_OT_layer_remove,
     PAINTR2_OT_layer_copy,
     PAINTR2_OT_layer_paste,
+    PAINTR2_OT_layer_duplicate,
+    PAINTR2_OT_layer_unlink_masks,
     PAINTR2_OT_layer_move,
     PAINTR2_OT_layer_group_selected,
     PAINTR2_OT_layer_reorder,

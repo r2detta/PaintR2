@@ -23,18 +23,42 @@ import bpy
 PAINT_MODE = 'TEXTURE_PAINT'
 
 
-def active_document(context=None):
-    """The layer stack of the active object's active material slot."""
+def active_material(context=None):
+    """The material currently selected for painting (material-first, D189).
+
+    Resolves from `scene.paintr2.active_material` when valid against the paint
+    set, falling back to `context.active_object.active_material`, then the
+    first prepared material (or first material) in the paint set.
+    """
+    from . import paintset
+    from . import prepare
+
     context = context or bpy.context
+    scene = getattr(context, "scene", None)
+    props = getattr(scene, "paintr2", None) if scene is not None else None
+    name = getattr(props, "active_material", "") if props is not None else ""
 
-    obj = context.active_object
-    if obj is None or obj.type != 'MESH':
-        return None
+    set_mats = paintset.paint_materials(scene)
+    if name:
+        mat = bpy.data.materials.get(name)
+        if mat is not None and (not set_mats or mat in set_mats):
+            return mat
 
-    material = obj.active_material
+    obj = getattr(context, "active_object", None)
+    if obj is not None and obj.type == 'MESH' and obj.active_material is not None:
+        return obj.active_material
+
+    for mat in set_mats:
+        if prepare.is_paint_material(mat):
+            return mat
+    return set_mats[0] if set_mats else None
+
+
+def active_document(context=None):
+    """The layer stack of the active material."""
+    material = active_material(context)
     if material is None or not hasattr(material, "paintr2"):
         return None
-
     return material.paintr2
 
 
@@ -68,7 +92,7 @@ def apply_paint_defaults(context=None):
     Blender defaults to `use_normal_falloff = True` with `normal_angle = 80`,
     which drops paint strength to zero beyond 80 degrees and prevents painting
     steep or grazing front-facing surfaces. Disabling it once per scene fixes
-    the cutoff while preserving any later user edit.
+    the cutoff while preserving any later user edit (D184).
     """
     context = context or bpy.context
     scene = getattr(context, "scene", None)
@@ -107,6 +131,21 @@ def sync_canvas(context=None):
     if image_paint.canvas != image:
         image_paint.canvas = image
 
+    # A mask packed into a shared atlas while inactive must become live again
+    # before the brush paints into it, or strokes would write to a texture the
+    # shader is not currently sampling -- on this material *and* any other
+    # material sharing the mask.
+    from . import maskpack
+    from . import nodegen
+
+    material = active_material(context)
+    if material is not None and maskpack.is_packed(material, image):
+        maskpack.mark_live(material, image)
+        nodegen.compile_material(material)
+
+    for affected in maskpack.invalidate_image(image.name):
+        nodegen.compile_material(affected)
+
     return image
 
 
@@ -116,6 +155,16 @@ def is_painting(context=None):
     return obj is not None and obj.mode == PAINT_MODE
 
 
+def _paint_target(context):
+    """The object Texture Paint runs against: the live proxy when open."""
+    from . import proxy
+    from . import session
+
+    if session.state.is_open:
+        return proxy.paint_object(getattr(context, "scene", None)), True
+    return getattr(context, "active_object", None), False
+
+
 def enter(context=None):
     """Switch to Texture Paint and aim it at the active layer.
 
@@ -123,9 +172,31 @@ def enter(context=None):
     """
     context = context or bpy.context
 
-    obj = context.active_object
+    obj, using_proxy = _paint_target(context)
     if obj is None or obj.type != 'MESH':
+        if using_proxy:
+            cur = getattr(context, "active_object", None)
+            if cur is not None and cur.mode == PAINT_MODE:
+                try:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                except RuntimeError:
+                    pass
+            return None, "No enabled model uses the active material"
         return None, "Select a mesh object"
+
+    if using_proxy and context.active_object is not obj:
+        view_layer = getattr(context, "view_layer", None)
+        if view_layer is not None:
+            for other in list(getattr(context, "selected_objects", ())):
+                try:
+                    other.select_set(False)
+                except RuntimeError:
+                    pass
+            try:
+                obj.select_set(True)
+                view_layer.objects.active = obj
+            except RuntimeError as error:
+                return None, str(error)
 
     if not obj.data.uv_layers:
         return None, f"{obj.name} has no UV map - unwrap it first"
@@ -173,14 +244,34 @@ def auto_sync_mode(context=None):
     """
     context = context or bpy.context
 
-    obj = context.active_object
+    obj, using_proxy = _paint_target(context)
     if obj is None or obj.type != 'MESH':
+        if using_proxy:
+            cur = getattr(context, "active_object", None)
+            if cur is not None and cur.mode == PAINT_MODE:
+                try:
+                    bpy.ops.object.mode_set(mode='OBJECT')
+                except RuntimeError:
+                    pass
         return None
 
     image = active_paint_image(context)
     painting = obj.mode == PAINT_MODE
 
     if image is not None:
+        if using_proxy and context.active_object is not obj:
+            view_layer = getattr(context, "view_layer", None)
+            if view_layer is not None:
+                for other in list(getattr(context, "selected_objects", ())):
+                    try:
+                        other.select_set(False)
+                    except RuntimeError:
+                        pass
+                try:
+                    obj.select_set(True)
+                    view_layer.objects.active = obj
+                except RuntimeError:
+                    return None
         if not painting:
             if not obj.data.uv_layers:
                 return None  # texture paint would be meaningless without UVs

@@ -5,8 +5,8 @@ A document hangs off a Material (`material.paintr2`) and owns an ordered list
 of layers. Index 0 is the TOP layer, matching how the stack reads on screen;
 the compiler walks it in reverse.
 
-Groups are folded into that one flat list rather than nested inside each
-other. A GROUP layer owns the layers that follow it with a greater `depth`:
+Groups are folded into that one flat list rather than nested inside each other
+(D79). A GROUP layer owns the layers that follow it with a greater `depth`:
 
     index  depth  layer
       0      0    Gradient
@@ -78,7 +78,7 @@ BLEND_MODES = (
 # Blend modes only the Normal channel has. A tangent-space normal is a
 # direction stored as a colour, and blending two of them as colours tilts the
 # surface somewhere nobody asked for -- these two add the top layer's detail
-# *onto* the surface below instead (measured).
+# *onto* the surface below instead (09_PLAN §2, measured in 05_BLENDER_52_NOTES).
 # Normal's plain "Normal" (MIX) is the third option: a copy, which is how a
 # masked layer flattens what is under it.
 NORMAL_BLEND_MODES = (
@@ -94,16 +94,16 @@ NORMAL_BLEND_MODES = (
 CHANNEL_BLEND_MODES = BLEND_MODES + NORMAL_BLEND_MODES
 
 # The channels a document carries, in the order everything uses them: the
-# panel, the compiler, the export. A material carries all five, always -- a
-# channel no layer writes to simply reads its default.
+# panel, the compiler, the export. A material carries all five, always (09_PLAN
+# S3) -- a channel no layer writes to simply reads its default.
 #
 # `kind` decides which field of PR2_LayerChannel is read and which socket the
 # group output gets:
 #
 #     COLOR   `color`, a colour socket
 #     FLOAT   `value`, 0..1
-#     SIGNED  `signed`, -1..1 with 0 flat -- Height (the flat point is 0 in
-#             the tree and only an export encodes it as 0.5)
+#     SIGNED  `signed`, -1..1 with 0 flat -- Height (D96 is superseded: the flat
+#             point is 0 in the tree and only an export encodes it as 0.5)
 #     NORMAL  `normal_color`, a tangent-space normal as a colour; starts flat
 #             (0.5, 0.5, 1), and with Normal (copy) blend a flat one flattens
 #             what is under it
@@ -113,13 +113,13 @@ CHANNEL_BLEND_MODES = BLEND_MODES + NORMAL_BLEND_MODES
 # layer's record starts with. Roughness 0.5 and Metallic 0 are also
 # Principled's own defaults, so a channel nobody touched looks like no channel.
 #
-# `colorspace` and `float_buffer` are the measured export rules: a PNG's bit
-# depth comes from the image buffer, not
+# `colorspace` and `float_buffer` are the measured export rules (D22, see
+# 05_BLENDER_52_NOTES): a PNG's bit depth comes from the image buffer, not
 # from any save setting, and a Non-Color target is the difference between
 # writing 0.31 and writing 0.60. Height needs the float buffer for a second
 # reason: a byte buffer clips the negative half (measured).
 #
-# `blend` is the mode a layer's record starts with. Height adds:
+# `blend` is the mode a layer's record starts with. Height adds (09_PLAN S6):
 # a full-cover layer at 0 must change nothing, and under MIX it would flatten
 # every bump beneath it. Normal starts on Detail for the same reason.
 CHANNELS = (
@@ -284,7 +284,7 @@ def _channel_image_changed(self, context):
     """An image went into (or out of) a channel slot: give it the channel's
     colour space, then rebuild -- an image is a different shape of tree.
 
-    The colour space is the channel's, never the user's to pick: a
+    The colour space is the channel's, never the user's to pick (D22): a
     roughness map read as sRGB is a roughness that is quietly wrong.
     """
     channel = _channel_of(self)
@@ -398,7 +398,7 @@ def _rewire(self, context):
 
     More than a recompile: the group's *interface* changes, and removing an
     output socket silently drops the link that fed Principled from it --
-    measured. So the material has to be wired again
+    measured, see 05_BLENDER_52_NOTES. So the material has to be wired again
     rather than left alone, which is why this is not `_recompile`.
     """
     from . import nodegen
@@ -420,7 +420,7 @@ class PR2_LayerChannel(PropertyGroup):
     node is emitted for it. Switching it off keeps the value, so switching it
     back on is getting the same layer back.
 
-    `blend_mode` and `opacity` are per channel -- except Base
+    `blend_mode` and `opacity` are per channel (09_PLAN S5) -- except Base
     Color's, which stay on the layer itself as `layer.blend_mode` and
     `layer.opacity`. Those two are what every file, every row and every test
     already reads, and moving them would buy nothing but a migration; the
@@ -433,7 +433,7 @@ class PR2_LayerChannel(PropertyGroup):
     and `add_layer` calls it.
 
     A PAINT layer takes its Base Color from `layer.image`, not from here, and
-    has no other channel at all: the brush paints Base Color only.
+    has no other channel at all: the brush paints Base Color only (D89).
     """
 
     enabled: BoolProperty(
@@ -502,9 +502,9 @@ class PR2_LayerChannel(PropertyGroup):
         update=_channel_opacity_changed,
     )
 
-    # A picture in this channel, on a Fill layer. Empty, the
+    # A picture in this channel, on a Fill layer (10_PLAN Q1, Q2). Empty, the
     # channel is its flat value. Set, it replaces Base Color's and Normal's
-    # value outright and is multiplied by the slider on the others. Held
+    # value outright and is multiplied by the slider on the others (Q8). Held
     # by path, the way Blender holds any image it opened -- packing it into
     # the .blend later is Blender's own business and changes nothing here.
     image: PointerProperty(
@@ -516,7 +516,7 @@ class PR2_LayerChannel(PropertyGroup):
     )
 
     # Normal only. A DirectX normal map has its green pointing down; this
-    # reads it as OpenGL without touching the file.
+    # reads it as OpenGL without touching the file (10_PLAN Q7).
     flip_green: BoolProperty(
         name="Convert DirectX to OpenGL",
         description="The image is a DirectX normal map: flip its green "
@@ -534,7 +534,7 @@ PROJECTION_MODES = (
 
 
 class PR2_Projection(PropertyGroup):
-    """How a Fill layer's channel images land on the model.
+    """How a Fill layer's channel images land on the model (10_PLAN Q3).
 
     One per layer, shared by every image the layer carries -- a colour map and
     its normal map stay registered with each other. A layer that wants two
@@ -626,7 +626,7 @@ class PR2_Layer(PropertyGroup):
     ch_normal: PointerProperty(type=PR2_LayerChannel)
     ch_height: PointerProperty(type=PR2_LayerChannel)
 
-    # Where this layer's channel images land. Present on every
+    # Where this layer's channel images land (10_PLAN). Present on every
     # layer, read only by a Fill that carries an image.
     projection: PointerProperty(type=PR2_Projection)
 
@@ -644,13 +644,14 @@ class PR2_Layer(PropertyGroup):
         """True when this layer contributes to `identifier`.
 
         An ADJUSTMENT layer answers the same way as every other layer: by its
-        channel records. With the channel picker an adjustment starts on the
-        channel being shown, and a
+        channel records (09_PLAN R4, D131 superseded). D131 took its boxes
+        away when there was no way to say which channel one was for; with the
+        channel picker an adjustment starts on the channel being shown, and a
         Levels meant for Roughness no longer touches the colour. A kind that
         means nothing for a channel -- a hue shift on Height -- is still
         skipped by `adjustment.applies_to`, whatever the box says.
         """
-        # The brush paints Base Color and nothing else: a
+        # The brush paints Base Color and nothing else (D89, 09_PLAN S2): a
         # paint layer's other channels are not switched off, they do not exist.
         if self.layer_type == 'PAINT' and identifier != 'BASE_COLOR':
             return False
@@ -804,7 +805,7 @@ class PR2_Layer(PropertyGroup):
 
     # A fixed palette, not a free colour: Blender's collection tags are the
     # language, the eight stay readable on the list background, and a closed
-    # set is what makes "filter by tag" possible later. The identifiers
+    # set is what makes "filter by tag" possible later (Q16). The identifiers
     # are Blender's own so the colours can be read from its theme.
     tag_color: EnumProperty(
         name="Color Tag",
@@ -834,7 +835,7 @@ class PR2_Layer(PropertyGroup):
     def paintable_image(self, effect_index=-1):
         """The image the brush should write into for this layer, or None.
 
-        The brush paints Base Color and nothing else, so a PAINT layer
+        The brush paints Base Color and nothing else (D89), so a PAINT layer
         that has closed its Base Color channel has nothing to paint into --
         the same as a Fill layer. Its mask is still paintable, because a mask
         belongs to the layer rather than to any one channel.
@@ -913,7 +914,7 @@ class PR2_Document(PropertyGroup):
     # while you paint cannot change what comes out of a bake.
 
     # Whether this material is one PaintR2 owns the surface of. A flag, not a
-    # name rule: "Set Models" now keeps the material's own name, so
+    # name rule: "Set Models" now keeps the material's own name (D143), so
     # `endswith("_paint")` stopped being able to answer -- and the flag is
     # also what makes running Set Models twice harmless, because it is what
     # says "this one has already been reset, do not reset it again".
@@ -924,8 +925,8 @@ class PR2_Document(PropertyGroup):
     )
 
     # Whether this material's images are UDIM. "Set Models" writes it when the
-    # material becomes a PaintR2 material and nothing writes it afterwards:
-    # every image of the stack has to agree, and there is no conversion.
+    # material becomes a PaintR2 material and nothing writes it afterwards
+    # (D181): every image of the stack has to agree, and there is no conversion.
     is_udim: BoolProperty(
         name="UDIM",
         description="This material's images hold one texture per UV tile",
@@ -933,8 +934,8 @@ class PR2_Document(PropertyGroup):
     )
 
     # Whether a mesh map bake makes this material's maps. Maps are per
-    # material, so this is the one place to say "not this texture set
-    # this time" -- ticked in the Objects / Materials list.
+    # material (D160), so this is the one place to say "not this texture set
+    # this time" -- ticked in the Objects / Materials list (D161).
     bake_enabled: BoolProperty(
         name="Bake",
         description="Bake mesh maps for this material. Unticked materials "
@@ -944,7 +945,7 @@ class PR2_Document(PropertyGroup):
 
     # Whether an export writes this material's textures. Ticked in the export
     # dialog, which lists every material of the paint set -- the Materials
-    # list only shows the active model's slots. On by default,
+    # list only shows the active model's slots (12_PLAN S1). On by default,
     # so an export with nothing unticked is the export it always was.
     export_enabled: BoolProperty(
         name="Export",
@@ -955,8 +956,8 @@ class PR2_Document(PropertyGroup):
     shader_mode: EnumProperty(
         name="Shader",
         description="How the compiled stack is shown on the model",
-        # Numbered, because a file stores the number: 3 was the Channel mode,
-        # and without the numbers Mesh Map would slide into its slot.
+        # Numbered, because a file stores the number: 3 was the Channel mode
+        # (D172), and without the numbers Mesh Map would slide into its slot.
         items=(
             ('PBR', "PBR", "Base Color through a Principled BSDF. The look "
              "the material actually has", 'NONE', 0),
@@ -984,8 +985,8 @@ class PR2_Document(PropertyGroup):
 
     # Which baked map the Mesh Map mode shows. A pointer rather than a map
     # name, so the wiring does not have to rebuild a name to find it -- the
-    # maps are the material's own. Display only, like the mode itself -- a
-    # bake never reads it.
+    # maps are the material's own (D160). Display
+    # only, like the mode itself -- a bake never reads it (D98).
     preview_map: PointerProperty(
         name="Mesh Map",
         description="The baked map the Mesh Map mode puts on the model",
@@ -997,7 +998,7 @@ class PR2_Document(PropertyGroup):
     # the document so the compiler can read it without reaching for a scene,
     # it is cleared when a file is loaded, and a bake forces it off for its
     # duration -- so nobody ever opens a file to a grey model with no
-    # explanation, and nothing exported ever carries it.
+    # explanation, and nothing exported ever carries it (D108).
 
     solo_mode: EnumProperty(
         name="Solo",
@@ -1073,6 +1074,8 @@ class PR2_Document(PropertyGroup):
             return
         if part == 'MASK' and not layer.has_mask:
             part = 'NONE'
+        if part == 'COLOR' and layer.layer_type == 'GROUP':
+            part = 'NONE'
         if layer.active_part != part:
             layer.active_part = part
         self.active_effect = -1
@@ -1119,7 +1122,7 @@ class PR2_Document(PropertyGroup):
     def uses(self, identifier):
         """True when this material carries `identifier` at all.
 
-        Every material carries all five. The question is kept
+        Every material carries all five (09_PLAN S3). The question is kept
         because the compiler, the bake and the export ask it, and an unknown
         identifier must still get a "no".
         """
@@ -1133,8 +1136,8 @@ class PR2_Document(PropertyGroup):
     # but it does decide which image the brush paints into.
     #
     # Which channel the layer rows show the blend and opacity of, and which
-    # channel a new effect goes to. A UI cursor like the one
-    # below it: nothing compiles off it and the viewport ignores it.
+    # channel a new effect goes to (09_PLAN S5, R4). A UI cursor like the one
+    # below it: nothing compiles off it and the viewport ignores it (R2).
     view_channel: EnumProperty(
         name="Channel",
         description="Which channel the layer rows show the blend mode and "
@@ -1426,7 +1429,7 @@ class PR2_Document(PropertyGroup):
         The new layer lands beside the active one, at the same depth, so
         adding a layer while inside a group puts it in that group.
 
-        It starts writing to Base Color only. Opening the other four by
+        It starts writing to Base Color only (D90). Opening the other four by
         default would mean every new layer claiming a roughness and a metallic
         it has no opinion about, and the whole point of the per-channel switch
         is that a layer says nothing about a channel it does not touch.
@@ -1438,7 +1441,7 @@ class PR2_Document(PropertyGroup):
         layer.enable_default_channels()
         if layer_type == 'ADJUSTMENT':
             # An adjustment changes the channel being looked at when it was
-            # added -- Base Color only if that is the one.
+            # added (09_PLAN R4) -- Base Color only if that is the one.
             for identifier in CHANNEL_IDS:
                 layer.channel(identifier).enabled = (
                     identifier == self.view_channel)

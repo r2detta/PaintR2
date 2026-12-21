@@ -72,7 +72,7 @@ class PAINTR2_OT_mask_add(bpy.types.Operator):
         # whatever the image says it is at the time.
         image, _ = prepare.image_for(
             material,
-            prepare.unique_image_name(f"{material.name}_{layer.name}_mask"),
+            prepare.unique_image_name(f"{material.name}_{layer.name}", suffix="_mask"),
             int(props.image_resolution),
             (value, value, value, 1.0),
             colorspace='Non-Color',
@@ -220,7 +220,7 @@ class PAINTR2_OT_mask_procedural_bake(bpy.types.Operator):
     bl_idname = "paintr2.mask_procedural_bake"
     bl_label = "Bake Procedural Mask"
     # The step is history.py's: it carries the baked pixels, and the hidden
-    # memfile step before it carries the switches this flips.
+    # memfile step before it carries the switches this flips (D182).
     bl_options = {'REGISTER'}
 
     @classmethod
@@ -231,7 +231,7 @@ class PAINTR2_OT_mask_procedural_bake(bpy.types.Operator):
     def execute(self, context):
         import numpy
 
-        from .. import bake, history, udim
+        from .. import bake, clipboard, history, udim
 
         material, layer = _active_layer(context)
         if layer is None:
@@ -243,14 +243,25 @@ class PAINTR2_OT_mask_procedural_bake(bpy.types.Operator):
             return {'CANCELLED'}
 
         existing = layer.mask_image
-        before = history.capture(existing) if existing is not None else None
+        was_shared = existing is not None and clipboard.is_image_shared(existing)
+        before = (history.capture(existing)
+                  if existing is not None and not was_shared else None)
 
         result = bake.bake_mask(obj, material, layer)
         if result.error is not None:
-            # The bake clears the image before it runs; a failed one must
-            # not leave the mask blank.
-            for tile, _bbox, pixels in before or ():
-                udim.write(existing, tile, pixels)
+            if was_shared:
+                made_img = layer.mask_image
+                layer.mask_image = existing
+                if made_img is not None and made_img != existing:
+                    try:
+                        bpy.data.images.remove(made_img)
+                    except (RuntimeError, ReferenceError):
+                        pass
+            else:
+                # The bake clears the image before it runs; a failed one must
+                # not leave the mask blank.
+                for tile, _bbox, pixels in before or ():
+                    udim.write(existing, tile, pixels)
             self.report({'ERROR'}, str(result.error))
             return {'CANCELLED'}
 
@@ -263,6 +274,11 @@ class PAINTR2_OT_mask_procedural_bake(bpy.types.Operator):
                 before.append((tile, (0, 0, width, height),
                                numpy.ones((height, width, 4), numpy.float32)))
         history.record(image, before)
+
+        from .. import maskpack
+
+        for affected in maskpack.invalidate_image(image.name):
+            nodegen.compile_material(affected)
 
         # Painting is the reason to bake it, so the brush is pointed at it.
         material.paintr2.set_active_part('MASK')
@@ -319,7 +335,7 @@ class PAINTR2_OT_mask_invert(bpy.types.Operator):
     bl_idname = "paintr2.mask_invert"
     bl_label = "Invert Mask"
     # No 'UNDO': history.py makes the step, and a memfile step on top of it
-    # would be a second Ctrl+Z that changes nothing.
+    # would be a second Ctrl+Z that changes nothing (D182).
     bl_options = {'REGISTER'}
 
     @classmethod
@@ -358,7 +374,84 @@ class PAINTR2_OT_mask_invert(bpy.types.Operator):
         image.update_tag()
         history.record(image, before)
 
-        self.report({'INFO'}, f"Inverted the mask on {layer.name}")
+        from .. import clipboard, maskpack
+
+        for affected in maskpack.invalidate_image(image.name):
+            nodegen.compile_material(affected)
+
+        users = clipboard.image_user_count(image)
+        if users > 1:
+            self.report(
+                {'INFO'},
+                f"Inverted shared mask on {layer.name} (used by {users} layers)",
+            )
+        else:
+            self.report({'INFO'}, f"Inverted the mask on {layer.name}")
+        return {'FINISHED'}
+
+
+def _make_unique_target(layer, effect_index):
+    if layer is None:
+        return None
+    if effect_index >= 0:
+        if effect_index >= len(layer.mask_effects):
+            return None
+        effect = layer.mask_effects[effect_index]
+        return effect.image if effect.effect_type == 'PAINT' else None
+    return layer.mask_image
+
+
+class PAINTR2_OT_mask_make_unique(bpy.types.Operator):
+    """Turn a shared mask or mask paint effect into an independent copy"""
+
+    bl_idname = "paintr2.mask_make_unique"
+    bl_label = "Make Mask Unique"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    effect_index: bpy.props.IntProperty(
+        name="Effect",
+        description="Mask effect index, or -1 for the layer's main mask",
+        default=-1,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        from .. import clipboard
+
+        _material, layer = _active_layer(context)
+        if layer is None:
+            return False
+        if layer.mask_image is not None and clipboard.is_image_shared(layer.mask_image):
+            return True
+        return any(
+            effect.effect_type == 'PAINT'
+            and effect.image is not None
+            and clipboard.is_image_shared(effect.image)
+            for effect in layer.mask_effects
+        )
+
+    def execute(self, context):
+        from .. import clipboard, paint, prepare, storage
+
+        material, layer = _active_layer(context)
+        target = _make_unique_target(layer, self.effect_index)
+        if target is None or not clipboard.is_image_shared(target):
+            return {'CANCELLED'}
+
+        clone = clipboard.duplicate_image(target, adopt=False)
+        if self.effect_index >= 0:
+            layer.mask_effects[self.effect_index].image = clone
+        else:
+            layer.mask_image = clone
+
+        prepare.sync_layer_names(material, layer)
+        storage.adopt_new_image(clone)
+
+        nodegen.compile_material(material)
+        paint.sync_canvas(context)
+
+        what = "mask paint effect" if self.effect_index >= 0 else "mask"
+        self.report({'INFO'}, f"Made {layer.name}'s {what} unique")
         return {'FINISHED'}
 
 
@@ -553,5 +646,6 @@ CLASSES = (
     PAINTR2_OT_mask_procedural_bake,
     PAINTR2_OT_mask_toggle,
     PAINTR2_OT_mask_invert,
+    PAINTR2_OT_mask_make_unique,
     PAINTR2_OT_mask_export,
 )

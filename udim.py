@@ -30,7 +30,8 @@ The pointer is looked up on every entry rather than remembered: undo rebuilds
 datablocks, so an address from before a stroke may be gone after it.
 
 The rest of the module answers the question before that one: which tiles a
-material needs. A material is UDIM or it is not, decided once by "Set Models"; this only reads UVs, and reading them never switches anything on.
+material needs. A material is UDIM or it is not, decided once by "Set Models"
+(D181); this only reads UVs, and reading them never switches anything on.
 """
 
 import contextlib
@@ -296,7 +297,7 @@ def unseamed_edges(mesh):
     The stroke does not bleed across these, which leaves a thin line of whatever
     is underneath. It is what moving part of a connected unwrap by a whole tile
     produces, and only pulling the shells a little apart in the UV editor cures
-    it: nothing here can bleed for the stroke.
+    it: nothing here can bleed for the stroke (D110).
     """
     layer = mesh.uv_layers.active
     count = len(mesh.polygons)

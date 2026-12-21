@@ -188,7 +188,7 @@ class PAINTR2_OT_ui_modal(bpy.types.Operator):
 
                 # A brush stroke that just ended tagged its image in a way
                 # that makes Blender's memfile undo drop the painting; this
-                # takes the tag back before anything writes a memfile.
+                # takes the tag back before anything writes a memfile (D182).
                 history.guard_images(storage.layer_images())
             return {'PASS_THROUGH'}
 

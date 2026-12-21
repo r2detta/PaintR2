@@ -15,7 +15,7 @@ as PNG or EXR.
 > ### ⚠️ Under development
 >
 > PaintR2 is **still being built** and has not reached 1.0 (the current series
-> is `0.11.x`). What it does today is **simple-level** texture painting: a layer
+> is `0.12.x`). What it does today is **simple-level** texture painting: a layer
 > stack, painting, fills, masks, and a **Base Color** export. It is not a
 > substitute for a full material pipeline.
 >
@@ -93,6 +93,7 @@ baking, saving layer images and export — happens in the PaintR2 workspace.
   subtree
 - Layer masks, and viewing a mask on its own
 - Colour labels, multiple selection, copy and paste
+- **Duplicate (`Shift D`), Linked Duplicate (`Ctrl Shift D`) and Linked Paste (`Ctrl Shift V`)** — share masks, mask paint effects and external channel textures across variants and materials; detach anytime with **Make Mask Unique** or **Unlink Masks**
 - Paint, fill, procedural, adjustment and node layer types
 
 **Painting**
@@ -132,6 +133,7 @@ baking, saving layer images and export — happens in the PaintR2 workspace.
   Roughness, Metallic, Normal (with the height baked in, OpenGL or DirectX)
   and Height — pick which ones, as PNG, OpenEXR, Targa or JPEG
 - Choose which materials to export, per model, with All / None
+- Optional filename **Prefix / Suffix** (placed before `.<UDIM>` on tiled textures)
 - Preview modes: PBR, Unlit, Diffuse, and a baked mesh map on its own
 - Lighting, HDRI and view transform controls inside the workspace
 
@@ -177,6 +179,8 @@ Press `F1` or `?` inside PaintR2 for the full list. The common ones:
 | `X` | Delete the layer, its mask, or the selected filter |
 | `Ctrl G` | Group the selected layers |
 | `Ctrl C` / `Ctrl V` | Copy / paste layers |
+| `Ctrl Shift V` | Linked paste (shared masks & channel textures) |
+| `Shift D` / `Ctrl Shift D` | Duplicate / linked duplicate layers |
 | `Ctrl Z` / `Ctrl Shift Z` | Undo / redo — strokes, fills and layer changes, in order |
 
 On macOS, `Cmd` works wherever `Ctrl` is listed.

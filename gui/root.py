@@ -30,9 +30,9 @@ row of height on controls that are inert half the time.
 The whole region is ours. None of Blender's own regions -- tool header, asset
 shelf, sidebar, toolbar -- is left showing inside a PaintR2 window; every one
 of them is hidden and everything they offered is drawn here instead, bound to
-the same RNA properties. That is a project rule, and it exists because the
-alternative was tried three times and produced a broken interface three
-times.
+the same RNA properties. That is a project rule, written down in CLAUDE.md and
+in docs/01_DECISIONS.md as D64, and it exists because the alternative was
+tried three times and produced a broken interface three times.
 
 Everything that acts on one layer lives *on that layer's row*: its blend mode,
 its opacity, its colour, its name. The panel keeps only what acts on the stack
@@ -50,7 +50,7 @@ from . import keymap
 from .colorpicker import ColorPicker, ColorSwatch, display_color
 from .dialog import Dialog
 from .props import Popover, PropertyPanel
-from .widget import Container
+from .widget import Container, Widget
 from .widgets import (
     Box,
     Button,
@@ -70,6 +70,70 @@ from .widgets import (
     ViewportArea,
 )
 
+
+
+class _ModelsHeader(Widget):
+    """Header row for Models list with master all/none paint checkbox (D189)."""
+
+    def __init__(self, on_toggle=None, name="object_label"):
+        super().__init__(name)
+        self.on_toggle = on_toggle
+        self.checked_count = 0
+        self.total_count = 0
+        self.tooltip = "Toggle painting on all models"
+
+    def _box_rect(self):
+        size = min(self.height, self.px(theme.FONT_SIZE + 2))
+        return (
+            self.x + self.px(theme.LIST_ROW_PAD),
+            self.y + (self.height - size) // 2,
+            size,
+        )
+
+    def draw(self):
+        bx, by, bsize = self._box_rect()
+        total = self.total_count
+        checked = self.checked_count
+        all_on = total > 0 and checked == total
+        partial = 0 < checked < total
+
+        bg = theme.WIDGET_ACTIVE if (all_on or partial) else theme.WIDGET
+        draw.widget(
+            bx, by, bsize, bsize,
+            theme.radius(bsize, self.ui_scale, 0.2),
+            bg, outline=theme.OUTLINE, emboss=theme.EMBOSS,
+        )
+        if all_on:
+            icons.check(bx, by, bsize, theme.WIDGET_TEXT_SEL)
+        elif partial:
+            bar_w = max(2, int(bsize * 0.55))
+            bar_h = max(1, self.px(2))
+            draw.rect(
+                bx + (bsize - bar_w) // 2,
+                by + (bsize - bar_h) // 2,
+                bar_w, bar_h, theme.WIDGET_TEXT_SEL,
+            )
+
+        size = self.px(theme.FONT_SIZE_SMALL)
+        _, text_h = draw.text_dimensions("Ag", size)
+        text_y = self.y + (self.height - text_h) // 2
+        text_x = bx + bsize + self.px(theme.LIST_CHIP_GAP + 2)
+        draw.text(text_x, text_y, "Models", size, theme.WIDGET_TEXT_DIM)
+
+        if total > 0 and checked < total:
+            badge = f"{checked}/{total}"
+            bw, _ = draw.text_dimensions(badge, size)
+            draw.text(
+                self.x + self.width - self.px(theme.LIST_ROW_PAD) - bw,
+                text_y, badge, size, theme.WIDGET_TEXT_DIM,
+            )
+
+    def handle(self, event):
+        if event.is_left_press and self.contains(event.mouse_x, event.mouse_y):
+            if self.total_count > 0 and self.on_toggle is not None:
+                self.on_toggle(self.checked_count < self.total_count)
+            return True
+        return False
 
 
 class UIRoot(Container):
@@ -122,12 +186,14 @@ class UIRoot(Container):
     # and these carry a name.
     TARGET_ROW = 22
     TARGET_LABEL = 16
-    # How much of the right-hand column the panel may take before the layer
-    # list starts losing rows to it. The layer list is what the window is for.
-    TARGETS_SHARE = 0.45
-    # And what it takes when there is nothing in it: enough for the two
-    # headings and one empty row each, so the panel still says what it is.
-    TARGETS_MIN_ROWS = 2
+    # User-sized heights for the Models and Materials lists, in unscaled pixels.
+    # Ranges match PR2_UIState.models_height and materials_height; the layer
+    # panel below always keeps LAYERS_MIN_HEIGHT.
+    MODELS_HEIGHT_RANGE = (22, 800)
+    MATERIALS_HEIGHT_RANGE = (22, 800)
+    LAYERS_MIN_HEIGHT = 160
+    _models_size = 66
+    _materials_size = 66
 
     # The properties section under the list. Its height is the user's, set by
     # dragging its top edge (`properties_height` in PR2_UIState) -- not fitted
@@ -252,7 +318,7 @@ class UIRoot(Container):
     # Options is not one of them any more. Its own popover held six settings
     # and shut on the first click outside it; the button now opens the brush
     # properties panel, where those six are a section and every other popover
-    # is one too.
+    # is one too (D154).
     BRUSH_PROPERTIES_ID = 'OPTIONS'
 
     # How long the pointer must rest before a tooltip appears, in seconds.
@@ -323,7 +389,7 @@ class UIRoot(Container):
         self.on_brush_pressure = None
         # (owner, key, value) and (action, *args) for the popovers, and for
         # the brush properties panel -- one pair of callbacks, because both
-        # draw the same rows.
+        # draw the same rows (D154).
         self.on_brush_prop = None
         self.on_brush_action = None
         # (is_open,) -- the brush properties panel's own switch.
@@ -365,7 +431,7 @@ class UIRoot(Container):
         # () -- the export dialog's Export button. Separate from
         # `on_display_action` on purpose: every other action in that panel
         # fires the moment it is clicked, and this one is the answer to a
-        # question the window asked first.
+        # question the window asked first (D158).
         self.on_export_run = None
         # Nothing selected: the click landed under the last row.
         self.on_layer_deselect = None
@@ -385,13 +451,26 @@ class UIRoot(Container):
         # Names and indices rather than datablocks, the same as everywhere
         # else in `gui/`: the toolkit is not allowed to hold an RNA wrapper.
         self.on_object_select = None
+        self.on_object_paint_toggle = None
+        self.on_object_solo = None
+        self.on_models_paint_all = None
         self.on_material_select = None
-        # (slot) -> tick or untick that material for the mesh map bake.
+        # (material name) -> tick or untick that material for the mesh map bake.
         self.on_material_bake_toggle = None
         # Both answer whether they did anything, so an unclaimed Ctrl C or
         # Ctrl V goes on to Blender instead of being eaten here.
         self.on_layer_copy = None
         self.on_layer_paste = None
+        self.on_layer_paste_linked = None
+        self.on_layer_duplicate = None
+        self.on_layer_duplicate_linked = None
+        self.on_mask_make_unique = None
+        self.on_layer_unlink_masks = None
+        # Viewport pixel sampler and system clipboard hooks injected by window.py
+        # so gui/ never imports bpy.
+        self.on_sample_viewport = None
+        self.on_clipboard_get = None
+        self.on_clipboard_set = None
 
         # index -> (content texture, mask texture); refreshed every redraw.
         self._thumbnails = {}
@@ -399,7 +478,6 @@ class UIRoot(Container):
         # What the Objects / Materials panel is showing, as plain dicts.
         self._object_rows = []
         self._material_rows = []
-        self._targets_height = 0
         # How many layers are on the clipboard. Pushed in, not asked for: the
         # toolkit has no clipboard and is not allowed to reach for one.
         self._clipboard_count = 0
@@ -456,7 +534,7 @@ class UIRoot(Container):
 
         # The one piece of Blender's own interface this window ever shows, and
         # it is not shown *inside* our region -- it gets an editor of its own
-        # beside us (the rule is about our region, not about the window). A shader
+        # beside us (D64 is about our region, not about the window). A shader
         # graph cannot be redrawn in our toolkit and should not be: it is where
         # a Custom pattern is built, and it has to be the real thing.
         self.graph_button = self.add(
@@ -513,7 +591,7 @@ class UIRoot(Container):
         # Between the viewport and the layer stack: the brush, described in
         # full. The strip above keeps its popovers -- open, change one thing,
         # close -- and this is the other way of working, left open while
-        # painting. Both are fed the same rows.
+        # painting. Both are fed the same rows (D154).
         self.brush_panel = self.add(Panel("Brush", 'BG_PANEL', "brush_panel"))
         self.brush_panel.visible = False
         self.brush_panel_rows = PropertyPanel(name="brush_panel_rows")
@@ -591,7 +669,7 @@ class UIRoot(Container):
         )
 
         # --- the brush strip ------------------------------------------------
-        # Blender's tool header is hidden, so this is the whole brush
+        # Blender's tool header is hidden (D64), so this is the whole brush
         # interface: the picker, the blend mode, the colours and the two values
         # a stroke is made of. Every control writes the property Blender writes
         # -- through `paint.brush_owner`, because unified paint settings
@@ -663,7 +741,7 @@ class UIRoot(Container):
 
         # Where the Options popover used to sit: the switch for the brush
         # properties panel. A toggle rather than a dropdown because the panel
-        # is the kind of thing you leave open, and a button that opens
+        # is the kind of thing you leave open (D154), and a button that opens
         # something which then stays open has to look pressed while it is.
         self.brush_panel_button = self.add(
             ToggleButton(
@@ -675,9 +753,9 @@ class UIRoot(Container):
         )
 
         # Brush, Texture, Texture Mask, Stroke, Falloff and Cursor --
-        # Blender's brush popovers, rebuilt from the same RNA properties.
-        # Their contents are pushed in by `sync_brush_panels` on every
-        # redraw.
+        # Blender's brush popovers, rebuilt from the same RNA properties
+        # (D64, D67). Their contents are pushed in by `sync_brush_panels`
+        # on every redraw.
         self.popovers = {}
         for identifier, label in self.BRUSH_POPOVERS:
             popover = self.add(
@@ -697,7 +775,7 @@ class UIRoot(Container):
         # Three fill tools share this strip because at this level they differ
         # in one thing only -- how far a click reaches -- and that is the one
         # control that changes with the tool. The colour swatches are deliberately *not* rebuilt: a fill
-        # paints with the brush's colour, so those three widgets are laid
+        # paints with the brush's colour (D69), so those three widgets are laid
         # out by both strips and never lose their value when the tool changes.
         self.fill_scope = self.add(
             Dropdown(on_change=self._on_fill_scope, name="fill_scope")
@@ -754,7 +832,7 @@ class UIRoot(Container):
         self.fill_select_buttons['CLICK'].active = True
 
         # Antialiasing and bleed. Rows rather than widgets, same as the brush
-        # popovers -- the spec comes from window.py on every redraw.
+        # popovers -- the spec comes from window.py on every redraw (D67).
         self.fill_options = self.add(
             Popover("Options", name="popover_fill_options")
         )
@@ -793,8 +871,8 @@ class UIRoot(Container):
             Panel("Objects / Materials", 'BG_PANEL', "targets")
         )
 
-        self.object_label = Label(
-            "Models", theme.FONT_SIZE_SMALL, 'WIDGET_TEXT_DIM',
+        self.object_label = _ModelsHeader(
+            on_toggle=lambda enable: self._emit(self.on_models_paint_all, enable),
             name="object_label",
         )
         self.targets.add(self.object_label, height=self.TARGET_LABEL)
@@ -806,6 +884,7 @@ class UIRoot(Container):
         self.object_list.empty_text = "No models - run Set Models"
         self.object_list.draw_row = self._draw_object_row
         self.object_list.on_activate = self._on_object_activate
+        self.object_list.on_row_click = self._on_object_row_click
         self.targets.add(self.object_list, height=None)
         self._object_list_index = len(self.targets.child_heights) - 1
 
@@ -934,6 +1013,7 @@ class UIRoot(Container):
         self.layer_list.drop_offset = self._drop_offset
         self.layer_list.drop_accepts = self._drop_accepts
         self.layer_list.drop_refuses = self._drop_refuses
+        self.layer_list.drop_changes = self._drop_changes
         self.layer_list.on_row_context = self._on_layer_row_context
         self.layer_list.drag_rows = self._dragged_rows
         self.layers.add(self.layer_list, height=None)
@@ -962,7 +1042,7 @@ class UIRoot(Container):
         self.layers.add(order_row, height=self.ICON_BUTTON)
 
         # Under the order buttons: the active layer's pattern, drawn from a
-        # row spec the same way the brush popovers are. It is the one
+        # row spec the same way the brush popovers are (D67). It is the one
         # place a procedural is edited after it has been added.
         self.properties = PropertyPanel(name="layer_properties")
         # The same box the list is drawn into, so the two read as one panel.
@@ -992,9 +1072,10 @@ class UIRoot(Container):
         # row that was clicked and driven as overlays. That is what lets a
         # 28-pixel row carry a nineteen-item menu and a text field.
 
-        # Which channel the rows' blend and opacity are showing, in the
-        # Layers title, right side. Only what the rows show changes -- the
-        # viewport keeps the whole material.
+        # Which channel the rows' blend and opacity are showing (09_PLAN S5).
+        # In the Layers title, right side, the way Substance puts its channel
+        # menu over its layer stack. Only what the rows show changes -- the
+        # viewport keeps the whole material (R2).
         self.channel_picker = self.add(
             Dropdown(on_change=self._on_channel_picked, name="channel_picker")
         )
@@ -1062,6 +1143,7 @@ class UIRoot(Container):
         self._key_actions = self._build_key_actions()
         self._selected_count = 0
         self._selection_has_group = False
+        self._selection_has_shared_masks = False
         # Which row a context menu was opened over.
         self._context_row = -1
         self._context_part = 'NONE'
@@ -1432,8 +1514,14 @@ class UIRoot(Container):
             # Only a painted mask is a file. A generated one is a pattern in
             # the shader with no pixels to write out.
             if row.get("paint_mask"):
+                if row.get("mask_shared"):
+                    items.append(('MASK_MAKE_UNIQUE', "Make Mask Unique"))
                 items.append(('EXPORT_MASK', "Export Mask..."))
                 items.append(('MASK_DELETE', "Delete Mask"))
+            return items
+
+        if row.get("type") == 'EFFECT' and row.get("image_shared"):
+            items.append(('EFFECT_MAKE_UNIQUE', "Make Paint Unique"))
             return items
 
         if not multi:
@@ -1441,12 +1529,18 @@ class UIRoot(Container):
         items.append(('SOLO', "Solo Layer"))
         # A layer without a mask has no chip to right-click for one, so the
         # way to make one is here.
-        if not multi and not row.get("has_mask") and row.get("type") != 'GROUP':
+        if not multi and not row.get("has_mask"):
             items.append(('MASK_WHITE', "Add White Mask"))
             items.append(('MASK_BLACK', "Add Black Mask"))
         items.append(('TAG', "Color Tag..."))
         if multi:
             items.append(('GROUP', f"Group {self._selected_count} Layers"))
+
+        items.append(('DUPLICATE', f"Duplicate {self._selected_count} Layers"
+                                   if multi else "Duplicate Layer"))
+        items.append(('DUPLICATE_LINKED',
+                      f"Linked Duplicate {self._selected_count} Layers"
+                      if multi else "Linked Duplicate"))
 
         # Copy and paste have keys, and a key nothing on screen mentions is a
         # key nobody finds. Paste only appears when there is something to
@@ -1455,6 +1549,13 @@ class UIRoot(Container):
                               if multi else "Copy Layer"))
         if self._clipboard_count:
             items.append(('PASTE', f"Paste {self._clipboard_count} Layer(s)"))
+            items.append(('PASTE_LINKED',
+                          f"Linked Paste {self._clipboard_count} Layer(s)"))
+
+        has_shared = (self._selection_has_shared_masks if multi
+                      else bool(row.get("subtree_has_shared_masks")))
+        if has_shared:
+            items.append(('UNLINK_MASKS', "Unlink Masks"))
 
         items.append(('DELETE', "Delete..."))
         return items
@@ -1489,6 +1590,11 @@ class UIRoot(Container):
             self._emit(self.on_mask_toggle, self._layer_index(index))
         elif identifier == 'MASK_INVERT':
             self._emit(self.on_mask_invert)
+        elif identifier == 'MASK_MAKE_UNIQUE':
+            self._emit(self.on_mask_make_unique, -1)
+        elif identifier == 'EFFECT_MAKE_UNIQUE':
+            row = self._row(index) or {}
+            self._emit(self.on_mask_make_unique, int(row.get("effect", -1)))
         elif identifier == 'MASK_DELETE':
             self._emit(self.on_mask_remove)
         elif identifier in ('MASK_WHITE', 'MASK_BLACK'):
@@ -1499,10 +1605,18 @@ class UIRoot(Container):
             self._open_fill_picker(index)
         elif identifier == 'GROUP':
             self._emit(self.on_layer_group_selected)
+        elif identifier == 'DUPLICATE':
+            self._emit(self.on_layer_duplicate)
+        elif identifier == 'DUPLICATE_LINKED':
+            self._emit(self.on_layer_duplicate_linked)
         elif identifier == 'COPY':
             self._emit(self.on_layer_copy)
         elif identifier == 'PASTE':
             self._emit(self.on_layer_paste)
+        elif identifier == 'PASTE_LINKED':
+            self._emit(self.on_layer_paste_linked)
+        elif identifier == 'UNLINK_MASKS':
+            self._emit(self.on_layer_unlink_masks)
         elif identifier == 'EFFECT':
             self._emit(self.on_effect_add, 'FILTER', "")
         elif identifier == 'PAINT_EFFECT':
@@ -2101,41 +2215,28 @@ class UIRoot(Container):
         Each material row: `{"name", "layers", "prepared", "color", "bake"}`;
         `bake` is absent on an empty slot, which has no checkbox.
         """
-        self._object_rows = list(objects)
-        self._material_rows = list(materials)
+        objects = list(objects)
+        materials = list(materials)
+        changed = (
+            objects != self._object_rows
+            or materials != self._material_rows
+            or active_object != self.object_list.active_index
+            or active_material != self.material_list.active_index
+        )
+        self._object_rows = objects
+        self._material_rows = materials
 
         self.object_list.rows = self._object_rows
         self.object_list.active_index = active_object
+        self.object_label.total_count = len(self._object_rows)
+        self.object_label.checked_count = sum(
+            1 for row in self._object_rows if row.get("paint", True)
+        )
         self.material_list.rows = self._material_rows
         self.material_list.active_index = active_material
 
-        height = self._targets_wanted_height()
-        if height != self._targets_height:
-            self._targets_height = height
-            self.on_resize()
+        if changed:
             self.request_redraw()
-
-    def _targets_wanted_height(self):
-        """How tall the panel wants to be for what is in it, unscaled.
-
-        Sized to its contents rather than given a fixed share: a session with
-        one model and one material would otherwise spend a third of the
-        column saying so, and the layer list is what the column is for.
-        """
-        pad = theme.PAD
-        gap = theme.GAP
-        title = theme.FONT_SIZE_TITLE + theme.PAD
-
-        rows = max(self.TARGETS_MIN_ROWS, len(self._object_rows)) \
-            + max(self.TARGETS_MIN_ROWS, len(self._material_rows))
-
-        return int(
-            title
-            + pad * 2
-            + self.TARGET_LABEL * 2
-            + rows * self.TARGET_ROW
-            + gap * 3
-        )
 
     def _draw_target_row(self, x, y, width, height, active, hovered):
         """The selection and hover backing every row in both lists shares."""
@@ -2157,26 +2258,55 @@ class UIRoot(Container):
         _, text_h = draw.text_dimensions("Ag", size)
         text_y = y + (height - text_h) // 2
 
+        uses_active = bool(item.get("uses_active", True))
+        paint_on = bool(item.get("paint", True))
+        dim_alpha = 1.0 if uses_active else 0.45
+
+        # Paint checkbox on the left, aligned with the master box in Models
+        # header and the bake checkbox column in Materials below (D189).
+        bx, by, bsize = self._target_checkbox_box(x, y, height)
+        bg = theme.WIDGET_ACTIVE if paint_on else theme.WIDGET
+        if not uses_active:
+            bg = bg[:3] + (bg[3] * dim_alpha,)
+        draw.widget(
+            bx, by, bsize, bsize, theme.radius(bsize, self._ui_scale, 0.2),
+            bg, outline=theme.OUTLINE, emboss=theme.EMBOSS,
+        )
+        if paint_on:
+            check_col = (
+                theme.WIDGET_TEXT_SEL if uses_active
+                else theme.WIDGET_TEXT_SEL[:3] + (dim_alpha,)
+            )
+            icons.check(bx, by, bsize, check_col)
+
+        text_x = x + pad + self._target_checkbox_width()
+
         # The count on the right, the name on the left, and the name gives way
         # first: a model with eight slots is worth knowing about, and "8" is
         # two characters against a name that can be forty.
         count = str(item.get("materials", 0))
         count_w, _ = draw.text_dimensions(count, size)
         right = x + width - pad
-
-        colour = theme.WIDGET_TEXT if active else theme.WIDGET_TEXT_DIM
-        draw.text(right - count_w, text_y, count, size, theme.WIDGET_TEXT_DIM)
+        count_col = (
+            theme.WIDGET_TEXT_DIM if uses_active
+            else theme.WIDGET_TEXT_DIM[:3] + (dim_alpha,)
+        )
+        draw.text(right - count_w, text_y, count, size, count_col)
 
         name_right = right - count_w - self.px(theme.GAP)
         name = item.get("name", "")
         if item.get("no_uv"):
-            # Not a warning icon: the word is the warning, and it is the one
-            # thing that stops this model from being paintable at all.
             name += "  (no UV)"
             colour = theme.DANGER if not active else theme.WIDGET_TEXT
+        elif uses_active and paint_on:
+            colour = theme.WIDGET_TEXT
+        else:
+            colour = theme.WIDGET_TEXT_DIM
+        if not uses_active and not item.get("no_uv"):
+            colour = colour[:3] + (dim_alpha,)
 
-        draw.text_elided(x + pad, text_y, name, size, colour,
-                         max(0, name_right - x - pad))
+        draw.text_elided(text_x, text_y, name, size, colour,
+                         max(0, name_right - text_x))
 
     def _draw_material_row(self, item, index, x, y, width, height, active,
                            hovered):
@@ -2197,7 +2327,7 @@ class UIRoot(Container):
         draw.text(right - count_w, text_y, count, size, theme.WIDGET_TEXT_DIM)
 
         # The bake tick first, at the left edge, so the column of them reads
-        # as one list of "which texture sets get maps".
+        # as one list of "which texture sets get maps" (D161).
         chip_x = x + pad
         box = self._material_bake_box(x, y, height)
         if box is not None and "bake" in item:
@@ -2240,20 +2370,40 @@ class UIRoot(Container):
             max(0, right - count_w - self.px(theme.GAP) - text_x),
         )
 
+    def _target_checkbox_box(self, x, y, height):
+        """(x, y, size) of a target list row's left-edge checkbox."""
+        size = self.px(theme.FONT_SIZE + 2)
+        return x + self.px(theme.LIST_ROW_PAD), y + (height - size) // 2, size
+
+    def _target_checkbox_width(self):
+        """How far the checkbox pushes the rest of the row right."""
+        return self.px(theme.FONT_SIZE + 2) + self.px(theme.LIST_CHIP_GAP + 2)
+
+    def _material_bake_box(self, x, y, height):
+        return self._target_checkbox_box(x, y, height)
+
+    def _material_bake_width(self):
+        return self._target_checkbox_width()
+
+    def _on_object_row_click(self, index, local_x, _local_y, alt=False,
+                             shift=False):
+        """Checkbox toggles one model; Alt+Click on checkbox solos it."""
+        if not 0 <= index < len(self._object_rows):
+            return False
+        if local_x >= self.px(theme.LIST_ROW_PAD) + self._target_checkbox_width():
+            return False
+        name = self._object_rows[index]["name"]
+        if alt:
+            self._emit(self.on_object_solo, name)
+        else:
+            self._emit(self.on_object_paint_toggle, name)
+        return True
+
     def _on_object_activate(self, index, extend=False, span=False,
                             local_x=None):
         if not 0 <= index < len(self._object_rows):
             return
-        self._emit(self.on_object_select, self._object_rows[index]["name"])
-
-    def _material_bake_box(self, x, y, height):
-        """(x, y, size) of a material row's bake checkbox."""
-        size = self.px(theme.FONT_SIZE + 2)
-        return x + self.px(theme.LIST_ROW_PAD), y + (height - size) // 2, size
-
-    def _material_bake_width(self):
-        """How far the checkbox pushes the rest of the row right."""
-        return self.px(theme.FONT_SIZE + 2) + self.px(theme.LIST_CHIP_GAP + 2)
+        self._emit(self.on_object_solo, self._object_rows[index]["name"])
 
     def _on_material_row_click(self, index, local_x, _local_y, alt=False,
                                shift=False):
@@ -2263,9 +2413,9 @@ class UIRoot(Container):
         row = self._material_rows[index]
         if "bake" not in row:
             return False
-        if local_x >= self.px(theme.LIST_ROW_PAD) + self._material_bake_width():
+        if local_x >= self.px(theme.LIST_ROW_PAD) + self._target_checkbox_width():
             return False
-        self._emit(self.on_material_bake_toggle, row.get("slot", index))
+        self._emit(self.on_material_bake_toggle, row.get("name", ""))
         return True
 
     def _on_material_activate(self, index, extend=False, span=False,
@@ -2273,7 +2423,7 @@ class UIRoot(Container):
         if not 0 <= index < len(self._material_rows):
             return
         self._emit(self.on_material_select,
-                   self._material_rows[index].get("slot", index))
+                   self._material_rows[index].get("name", ""))
 
     # --- layer list -------------------------------------------------------
 
@@ -2304,7 +2454,7 @@ class UIRoot(Container):
         # put one -- and a button that looks live and reports a refusal is
         # worse than one that says up front it is not available.
         # Several layers selected has no single answer to "which layer's
-        # half", and an ambiguous edit is not made at all.
+        # half", and D80 says an ambiguous edit is not made at all.
         several = int(active.get("selected_count", 1)) > 1 if active else False
         part = 'NONE' if several else (active.get("part") if active else 'NONE')
         part = part or 'NONE'
@@ -2347,6 +2497,10 @@ class UIRoot(Container):
         if has_group != self._selection_has_group:
             self._selection_has_group = has_group
             changed = True
+
+        self._selection_has_shared_masks = bool(
+            active and active.get("selection_has_shared_masks")
+        )
 
         # Disabled, not merely inert: a button that looks live and does nothing
         # is worse than one that says it is not available. Adding a layer is
@@ -2589,6 +2743,8 @@ class UIRoot(Container):
                 icons.cross(mx, my, chip, theme.WIDGET_TEXT)
             self._chip_border(mx, my, chip, item.get("target") == 'MASK')
             self._draw_effect_mark(mx, my, chip, item.get("mask_effects"))
+            if item.get("mask_shared"):
+                self._draw_link_badge(mx, my, chip)
 
         name_x, _, name_width, _ = zones['NAME']
         size = self.px(theme.FONT_SIZE)
@@ -2646,6 +2802,17 @@ class UIRoot(Container):
         thickness = max(1, self.px(theme.LIST_MARK_HEIGHT))
         draw.rect(x, y - self.px(theme.LIST_MARK_GAP) - thickness,
                   size, thickness, theme.EFFECT_MARK)
+
+    def _draw_link_badge(self, x, y, size):
+        """A small corner link glyph marking a mask shared with another layer."""
+        badge = max(self.px(9), int(size * 0.48))
+        pad = max(1, self.px(1))
+        bx = x + size - badge
+        by = y + size - badge
+        draw.rounded_rect(
+            bx, by, badge, badge, max(1, self.px(2)), (0.0, 0.0, 0.0, 0.72)
+        )
+        icons.link(bx + pad, by + pad, max(1, badge - pad * 2), theme.WIDGET_TEXT)
 
     def _draw_effect_row(self, item, zones, x, y, width, height, active):
         """An effect, drawn as something *inside* a layer rather than beside it.
@@ -2717,6 +2884,8 @@ class UIRoot(Container):
         )
         glyph(cx, cy, small,
               theme.WIDGET_TEXT if selected else theme.WIDGET_TEXT_DIM)
+        if item.get("image_shared"):
+            self._draw_link_badge(cx, cy, small)
 
         name_x, _, name_width, _ = zones['NAME']
         size = self.px(theme.FONT_SIZE_SMALL)
@@ -2950,7 +3119,7 @@ class UIRoot(Container):
         # CONTENT and MASK are deliberately *not* handled here. Selecting a
         # half of a layer is a selection, so it belongs on the same path as
         # selecting the layer -- and a click this path takes is never half of
-        # a double click, which the colour chip needs.
+        # a double click, which the colour chip needs (D126).
 
         # A dash is not a control: a click on it is a click on the row.
         if row.get("channel_absent") and zone in ('BLEND', 'OPACITY'):
@@ -2997,7 +3166,7 @@ class UIRoot(Container):
         # A fill layer's chip carries its colour, and the first click on it
         # now means "select this half" -- so picking the colour has to be the
         # second one. Two things worth doing to one chip, and the click count
-        # is what separates them.
+        # is what separates them (D126).
         if zone == 'CONTENT' and row.get("color") is not None:
             self._open_fill_picker(index)
             return
@@ -3065,17 +3234,18 @@ class UIRoot(Container):
 
         The chips are the two halves; everything else on the row is the layer
         itself, which is a third state and not a shorthand for the first one.
-        A group has no halves at all -- no content to paint, no mask chip.
+        A group has no content half of its own, so only its mask chip can be
+        selected.
         """
         row = self._row(index) or {}
-        if row.get("type") == 'GROUP' or local_x is None:
+        if local_x is None:
             return 'NONE'
 
         zone = self._zone_at(index, local_x)
-        if zone == 'CONTENT':
-            return 'COLOR'
         if zone == 'MASK' and row.get("has_mask"):
             return 'MASK'
+        if zone == 'CONTENT' and row.get("type") != 'GROUP':
+            return 'COLOR'
         return 'NONE'
 
     def _on_layer_activate(self, index, extend=False, span=False, local_x=None):
@@ -3155,11 +3325,11 @@ class UIRoot(Container):
 
         One gap on screen can mean two different things. Between the last child
         of a group and the layer after it, a drop is either "still in the
-        group" or "out of it, underneath it" -- the rows cannot tell those
-        apart, and neither can a y coordinate. What bounds them is the pair
-        around the gap: nothing may nest deeper than one level into the row
-        above, and nothing may sit shallower than the row below, or it would
-        cut that row off from its own group.
+        group, as its bottom-most layer" or "out of it, underneath it". What
+        bounds them is the pair around the gap: a gap never enters a closed or
+        empty group (dropping *onto* the group row does that), and nothing may
+        sit shallower than the row below, or it would cut that row off from its
+        own group.
         """
         rows = self.layer_list.rows
         above = rows[gap - 1] if 0 < gap <= len(rows) else None
@@ -3168,31 +3338,66 @@ class UIRoot(Container):
         if above is None:
             return 0, 0
 
-        deepest = int(above.get("depth", 0))
-        if above.get("type") == 'GROUP':
-            # Closed groups take drops too. Nothing is lost by it -- the data
-            # side opens a group it has just dropped something into, so the
-            # layer is never put somewhere it cannot be seen.
-            deepest += 1
-
         shallowest = int(below.get("depth", 0)) if below is not None else 0
+
+        above_depth = int(above.get("depth", 0))
+        if above.get("type") == 'EFFECT':
+            above_depth = max(0, above_depth - 1)
+
+        deepest = max(shallowest, above_depth)
         return min(shallowest, deepest), deepest
 
-    def _gap_depth(self, gap):
+    def _gap_depth(self, gap, drag_y=None):
         """How deeply nested a drop *between* two rows lands.
 
-        The shallowest the gap allows, which is the depth of the row below it.
-        That is the rule that makes the obvious gesture obvious: a drop under
-        a group -- under all of it -- lands beside the group, not in it, and
-        the only way into a group is to drop on the group itself.
+        When the gap only allows one depth (between siblings, or right under an
+        open group's header), that depth is returned unconditionally.
+
+        When a gap sits at the bottom of one or more open groups (so both
+        "bottom-most inside the group" and "outside, below the group" are
+        valid), `drag_y` relative to the gap boundary (`row_top(gap)`) picks
+        between them:
+
+        * on or below the boundary (over the row below, or the empty space
+          under the list): `shallowest`, outside the group;
+        * above the boundary (still over the lower half of the last child):
+          inside the group. If several nested groups end at the same gap, the
+          lower half of that row steps from `shallowest + 1` near its bottom
+          edge up to `deepest` near its middle.
         """
-        return self._depth_range(gap)[0]
+        shallowest, deepest = self._depth_range(gap)
+        if shallowest >= deepest or drag_y is None:
+            return shallowest
+
+        lst = self.layer_list
+        boundary = lst.row_top(gap)
+        if drag_y <= boundary:
+            return shallowest
+
+        span = max(1.0, lst._pitch() * 0.5)
+        steps = deepest - shallowest
+        frac = min(0.999, max(0.0, (drag_y - boundary) / span))
+        return shallowest + 1 + int(frac * steps)
 
     def _drop_offset(self, gap):
         """Where to draw the drop line, so the nesting is visible before the drop."""
         if gap < 0:
             return 0
-        return self.px(self.ROW_PADDING) + self.px(self.INDENT) * self._gap_depth(gap)
+        drag_y = self.layer_list._drag_y if self.layer_list._dragging else None
+        return self.px(self.ROW_PADDING) + self.px(self.INDENT) * self._gap_depth(gap, drag_y)
+
+    def _drop_changes(self, from_index, gap, drag_y=None):
+        """Whether dropping `from_index` into an adjacent gap changes its depth.
+
+        Dropping into the gap directly above or below a row is normally a
+        no-op -- except when the nesting changes, which is how a layer right
+        below a group steps into the bottom of it, or the last child of a
+        group steps back out.
+        """
+        row = self._row(from_index)
+        if row is None or row.get("type") == 'EFFECT':
+            return False
+        return self._gap_depth(gap, drag_y) != int(row.get("depth", 0))
 
     def _row_subtree(self, row_index):
         """The rows `row_index` owns on screen, itself included."""
@@ -3266,7 +3471,7 @@ class UIRoot(Container):
             return False
         return row_index in self._dragged_rows(from_index)
 
-    def _on_layer_reorder(self, from_index, to_index, onto_index=-1):
+    def _on_layer_reorder(self, from_index, to_index, onto_index=-1, drag_y=None):
         """Turn a drop into "under this layer, this deep".
 
         A gap on screen is not a gap in the stack -- a closed group hides its
@@ -3274,8 +3479,9 @@ class UIRoot(Container):
         it and the next one. The row above does say unambiguously which layer
         the block lands under, and the data side turns that into a position.
 
-        Dropping *onto* a group is the other half: it is the only way in, and
-        it puts the block at the top of that group.
+        Dropping *onto* a group puts the block at the top of that group;
+        dropping in the gap below its last child can land either at the bottom
+        of the group or outside it, decided by `drag_y` in `_gap_depth`.
 
         This is the one gesture a multiple selection does allow: it moves
         every selected layer, which is unambiguous in a way that editing one
@@ -3300,7 +3506,7 @@ class UIRoot(Container):
         after = -1 if above is None else int(above.get("index", to_index - 1))
 
         self._emit(self.on_layer_reorder, self._layer_index(from_index), after,
-                   self._gap_depth(to_index), False)
+                   self._gap_depth(to_index, drag_y), False)
 
     # --- overlay ----------------------------------------------------------
 
@@ -3427,6 +3633,14 @@ class UIRoot(Container):
         width = getattr(ui_state, "right_panel_width", self._layers_width)
         visible = getattr(ui_state, "show_right_panel", True)
         targets = getattr(ui_state, "show_targets_panel", True)
+        m_low, m_high = self.MODELS_HEIGHT_RANGE
+        models_h = int(max(m_low, min(m_high, getattr(
+            ui_state, "models_height", self._models_size
+        ))))
+        mat_low, mat_high = self.MATERIALS_HEIGHT_RANGE
+        materials_h = int(max(mat_low, min(mat_high, getattr(
+            ui_state, "materials_height", self._materials_size
+        ))))
         left_width = getattr(ui_state, "left_panel_width", self._display_width)
         left_visible = getattr(ui_state, "show_left_panel", False)
         page = getattr(ui_state, "left_panel_page", 'DISPLAY')
@@ -3435,6 +3649,8 @@ class UIRoot(Container):
             self.layers.visible != visible
             or self._show_targets != targets
             or self._layers_width != width
+            or self._models_size != models_h
+            or self._materials_size != materials_h
             or self.display.visible != left_visible
             or self._display_width != left_width
             or self._left_page != page
@@ -3459,6 +3675,8 @@ class UIRoot(Container):
         self.targets.visible = visible and targets
         self.targets_button.active = targets
         self._layers_width = width
+        self._models_size = models_h
+        self._materials_size = materials_h
         self.display.visible = left_visible
         self._display_width = left_width
         self._left_page = page
@@ -3478,7 +3696,7 @@ class UIRoot(Container):
                 self.needs_redraw = True
 
     def _layout_brush_strip(self, control_y, control_h, start, pad, gap):
-        """Blender's tool header, in our own widgets.
+        """Blender's tool header, in our own widgets. See D64.
 
         Laid out from `start` -- `pad`, less however far the strip is
         scrolled -- and returns the right edge of the last control.
@@ -3794,13 +4012,17 @@ class UIRoot(Container):
             column_x = self.width - layers_w
 
             # The right-hand column, split: what is being painted on top, its
-            # layers underneath. The top panel gets what it asked for, capped
-            # -- a set with twelve models in it must not push the layer list
-            # off the bottom of the window.
+            # layers underneath. Both target lists keep the heights the user
+            # dragged them to; only a window too short to leave Layers its
+            # minimum height scales them down temporarily.
             targets_h = 0
             if self.targets.visible:
-                cap = int(band_h * self.TARGETS_SHARE)
-                targets_h = min(self.px(self._targets_height), cap)
+                targets_h, models_h, materials_h = self._fitted_target_heights(band_h)
+                scale = max(self._ui_scale, 0.0001)
+                self.targets.child_heights[self._object_list_index] = \
+                    models_h / scale
+                self.targets.child_heights[self._material_list_index] = \
+                    materials_h / scale
                 self.targets.set_rect(
                     column_x, band_y + band_h - targets_h, layers_w, targets_h
                 )
@@ -3810,9 +4032,13 @@ class UIRoot(Container):
             self.layers.set_rect(
                 column_x, band_y, layers_w, max(0, band_h - targets_h)
             )
+            if self.properties.rows:
+                wanted = self._fitted_properties_height()
+                if wanted != self._properties_height:
+                    self._properties_height = wanted
+                    self.layers.child_heights[self._properties_index] = wanted
+                    self.layers.on_resize()
             self._place_channel_picker()
-
-            self._fit_target_lists(targets_h)
 
     def _place_channel_picker(self):
         """Top right of the Layers panel, level with its title."""
@@ -3831,48 +4057,44 @@ class UIRoot(Container):
             top - height, width, height,
         )
 
-    def _fit_target_lists(self, panel_height):
-        """Give each of the two lists the rows it has, and share what is left.
+    def _band_height(self):
+        return max(0, self.tool_bar.y)
 
-        Written here rather than left to `Panel`, which splits its flexible
-        children evenly: one model and six materials would put three empty
-        rows above a list that is scrolling.
-        """
-        if not self.targets.visible or panel_height <= 0:
-            return
+    def _targets_chrome_height(self):
+        return (
+            self.px(self.targets._title_height())
+            + self.px(self.targets.padding) * 2
+            + self.px(self.TARGET_LABEL) * 2
+            + self.px(self.targets.gap) * 3
+        )
 
-        pad = self.px(theme.PAD)
-        gap = self.px(theme.GAP)
-        title = self.px(theme.FONT_SIZE_TITLE + theme.PAD)
-        labels = self.px(self.TARGET_LABEL) * 2
+    def _fitted_target_heights(self, band_h):
+        """Return `(panel_h, models_h, materials_h)` in scaled pixels."""
+        chrome = self._targets_chrome_height()
+        max_panel = max(0, band_h - self.px(self.LAYERS_MIN_HEIGHT))
+        avail = max(0, max_panel - chrome)
+        if avail <= 0:
+            return (min(chrome, max_panel), 0, 0)
 
-        available = panel_height - title - pad * 2 - labels - gap * 3
-        if available <= 0:
-            return
-
-        row = max(1, self.px(self.TARGET_ROW))
-        objects = max(self.TARGETS_MIN_ROWS, len(self._object_rows))
-        materials = max(self.TARGETS_MIN_ROWS, len(self._material_rows))
-
-        wanted = (objects + materials) * row
-        if wanted <= available:
-            object_h = objects * row
+        wanted_m = self.px(self._models_size)
+        wanted_mat = self.px(self._materials_size)
+        if wanted_m + wanted_mat <= avail:
+            models_h, materials_h = wanted_m, wanted_mat
         else:
-            # Not enough room for both. They give way in proportion, and each
-            # keeps at least one row -- a list showing nothing is a list that
-            # looks broken rather than short.
-            share = available * objects / max(1, objects + materials)
-            object_h = max(row, min(available - row, int(share)))
+            row = max(1, self.px(self.TARGET_ROW))
+            floor = min(row, avail // 2)
+            share = int(round(avail * wanted_m / max(1, wanted_m + wanted_mat)))
+            models_h = max(floor, min(avail - floor, share))
+            materials_h = avail - models_h
 
-        self.targets.child_heights[self._object_list_index] = \
-            object_h / max(self._ui_scale, 0.0001)
-        self.targets.child_heights[self._material_list_index] = \
-            (available - object_h) / max(self._ui_scale, 0.0001)
-        self.targets.on_resize()
+        return (chrome + models_h + materials_h, models_h, materials_h)
 
     # --- drawing ----------------------------------------------------------
 
     def draw(self):
+        # Cleared before drawing so an overlay that asks for a follow-up frame
+        # during draw_popup() (e.g. ColorPicker._resolve_sample) keeps it set.
+        self.needs_redraw = False
         # Deliberately no full-region fill: Blender has already drawn the live
         # viewport across the whole area, and every panel paints its own opaque
         # background on top. The gap left over *is* the canvas.
@@ -3893,8 +4115,6 @@ class UIRoot(Container):
 
             if self.debug:
                 self._draw_debug()
-
-        self.needs_redraw = False
 
     def _draw_header_edge(self):
         """Hard lines separating the two bars at the top of the window.
@@ -3984,12 +4204,24 @@ class UIRoot(Container):
         """
         grab = self.px(self.SPLITTER_GRAB)
 
-        # The Properties section's top edge: the one horizontal splitter.
+        # The Properties section's top edge: a horizontal splitter.
         props = self.properties
         if self.layers.visible and props.height > 0 and \
                 props.x <= mouse_x < props.x + props.width and \
                 abs(mouse_y - (props.y + props.height)) <= grab:
             return 'PROPERTIES'
+
+        if self.layers.visible and self.targets.visible and \
+                self.targets.height > 0:
+            obj = self.object_list
+            if obj.height > 0 and obj.x <= mouse_x < obj.x + obj.width:
+                edge_y = obj.y - self.px(self.targets.gap) // 2
+                if abs(mouse_y - edge_y) <= grab:
+                    return 'MODELS'
+
+            if self.targets.x + grab < mouse_x < self.targets.x + self.targets.width and \
+                    abs(mouse_y - self.targets.y) <= grab:
+                return 'MATERIALS'
 
         if self.layers.visible:
             top = self.targets if self.targets.visible else self.layers
@@ -4014,6 +4246,48 @@ class UIRoot(Container):
 
     def _drag_splitter(self, mouse_x, mouse_y=0):
         """Resize the panel being dragged. True when the width changed."""
+        if self._splitter == 'MODELS':
+            low, high = self.MODELS_HEIGHT_RANGE
+            scale = max(1e-6, self._ui_scale)
+            gap = self.px(self.targets.gap)
+            top = self.object_list.y + self.object_list.height
+            avail = max(
+                0,
+                self._band_height()
+                - self.px(self.LAYERS_MIN_HEIGHT)
+                - self._targets_chrome_height(),
+            )
+            upper = min(high, max(low, int((avail - self.material_list.height) / scale)))
+            wanted = int(max(low, min(upper, round((top - (mouse_y + gap // 2)) / scale))))
+            if wanted == self._models_size:
+                return False
+            self._models_size = wanted
+            self.set_rect(0, 0, self.width, self.height)
+            self.needs_redraw = True
+            self._emit(self.on_panel_width, 'MODELS', wanted)
+            return True
+
+        if self._splitter == 'MATERIALS':
+            low, high = self.MATERIALS_HEIGHT_RANGE
+            scale = max(1e-6, self._ui_scale)
+            pad = self.px(self.targets.padding)
+            top = self.material_list.y + self.material_list.height
+            avail = max(
+                0,
+                self._band_height()
+                - self.px(self.LAYERS_MIN_HEIGHT)
+                - self._targets_chrome_height(),
+            )
+            upper = min(high, max(low, int((avail - self.object_list.height) / scale)))
+            wanted = int(max(low, min(upper, round((top - (mouse_y + pad)) / scale))))
+            if wanted == self._materials_size:
+                return False
+            self._materials_size = wanted
+            self.set_rect(0, 0, self.width, self.height)
+            self.needs_redraw = True
+            self._emit(self.on_panel_width, 'MATERIALS', wanted)
+            return True
+
         if self._splitter == 'PROPERTIES':
             low, high = self.PROPERTIES_HEIGHT_RANGE
             wanted = (mouse_y - self.properties.y) / max(1e-6, self._ui_scale)
@@ -4225,6 +4499,9 @@ class UIRoot(Container):
             # sees.
             'layer_copy': lambda _e: self._ask(self.on_layer_copy),
             'layer_paste': lambda _e: self._ask(self.on_layer_paste),
+            'layer_paste_linked': lambda _e: self._ask(self.on_layer_paste_linked),
+            'layer_duplicate': lambda _e: self._ask(self.on_layer_duplicate),
+            'layer_duplicate_linked': lambda _e: self._ask(self.on_layer_duplicate_linked),
             'shortcuts': self._key_shortcuts,
         }
 
@@ -4336,8 +4613,14 @@ class UIRoot(Container):
         modal operator reads this and hands it to Blender. The names are
         Blender's own `cursor_modal_set` identifiers.
         """
+        if self.picker.visible and self.picker.sampling:
+            return 'EYEDROPPER'
+        if isinstance(self._overlay, TextField) and (
+            self._overlay._dragging or self._overlay.contains(*self._last_mouse)
+        ):
+            return 'TEXT'
         side = self._splitter or self._over_splitter
-        if side == 'PROPERTIES':
+        if side in ('PROPERTIES', 'MODELS', 'MATERIALS'):
             return 'MOVE_Y'
         if side is not None:
             return 'MOVE_X'
@@ -4402,6 +4685,18 @@ class UIRoot(Container):
 
         colour = (theme.ACCENT if self._splitter else
                   theme.ACCENT[:3] + (theme.ACCENT[3] * 0.5,))
+        if side == 'MODELS':
+            obj = self.object_list
+            thickness = max(1, self.px(2))
+            edge_y = obj.y - self.px(self.targets.gap) // 2
+            draw.rect(obj.x, edge_y - thickness // 2,
+                      obj.width, thickness, colour)
+            return
+        if side == 'MATERIALS':
+            thickness = max(1, self.px(2))
+            draw.rect(self.targets.x, self.targets.y - thickness // 2,
+                      self.targets.width, thickness, colour)
+            return
         if side == 'PROPERTIES':
             props = self.properties
             thickness = max(1, self.px(2))
